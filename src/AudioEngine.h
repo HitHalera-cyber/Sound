@@ -1,0 +1,105 @@
+#pragma once
+
+#include <juce_audio_devices/juce_audio_devices.h>
+#include "Timeline.h"
+#include "Ring.h"
+#include <mutex>
+#include <optional>
+#include <thread>
+
+namespace sound
+{
+struct CaptureView
+{
+    Timeline timeline;
+    ClipPtr clip;
+};
+
+class AudioEngine final : private juce::AudioIODeviceCallback
+{
+public:
+    AudioEngine();
+    ~AudioEngine() override;
+
+    juce::String open(bool inputPermitted, const juce::XmlElement* savedSetup);
+    juce::AudioDeviceManager& devices() { return deviceManager; }
+    int sampleRate() const { return rate.load(); }
+    int inputChannels() const { return inputs.load(); }
+    int outputChannels() const { return outputs.load(); }
+    void setMonitoring(bool enabled) { monitoring.store(enabled); }
+    bool monitorIsQuiet() const { return quiet.load(); }
+    bool setEq(const Eq& eq);
+    unsigned deviceVersion() const { return version.load(); }
+    bool play(std::unique_ptr<Clip> clip);
+    void stopPreview() { previewStop.store(true); }
+    bool isPlaying() const { return preview.load() != nullptr; }
+    double previewProgress() const { return progress.load() * 0.001; }
+
+    CaptureView freeze();
+    std::optional<Timeline> liveTimeline(std::int64_t& lastFrame);
+    bool startRecording(const juce::File& destination, int bits);
+    void stopRecording();
+    bool isRecording() const { return recordingActive.load(); }
+    juce::String takeRecordingMessage();
+    unsigned droppedFrames() const { return dropped.load(std::memory_order_relaxed); }
+
+private:
+    struct EqCommand { FilterDesign design; int rate{}; };
+    struct Recording
+    {
+        std::unique_ptr<juce::TemporaryFile> file;
+        std::unique_ptr<juce::AudioFormatWriter> writer;
+        std::int64_t first{}, end{-1};
+        int rate{};
+        bool gap{};
+    };
+
+    void audioDeviceAboutToStart(juce::AudioIODevice*) override;
+    void audioDeviceStopped() override;
+    void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
+                                           const juce::AudioIODeviceCallbackContext&) override;
+    void run();
+    void consume(const Frame&);
+    Timeline makeTimeline() const;
+    void resetHistory(int newRate, std::int64_t index);
+    void flushRecording(int frames);
+    void finishRecording(bool success, juce::String suffix = {});
+
+    juce::AudioDeviceManager deviceManager;
+
+    Ring<Frame, 65536> captured;
+    Ring<EqCommand, 16> commands;
+    std::atomic<int> rate{}, inputs{}, outputs{}, progress{};
+    std::atomic<bool> monitoring{}, quiet{true}, previewStop{}, recordingActive{};
+    std::atomic<unsigned> dropped{}, version{};
+    std::atomic<std::int64_t> published{};
+    std::atomic<Clip*> preview{};
+    static_assert(std::atomic<Clip*>::is_always_lock_free && std::atomic<std::int64_t>::is_always_lock_free);
+
+    // Owned by the GUI until the callback has released the preview pointer.
+    std::unique_ptr<Clip> previewOwner;
+    bool opened{};
+
+    // Audio callback state
+    std::int64_t frameIndex{};
+    int runningRate{}, activeBank{}, transition{}, warmFrames{}, fadeFrames{}, previewFrame{};
+    float monitorGain{}, previewGain{};
+    std::array<FilterBank, 2> banks;
+    std::array<Frame, 256> block{};
+
+    // Capture worker state, also read under captureMutex by the GUI.
+    std::mutex captureMutex;
+    std::vector<Frame> history;
+    std::array<Column, historyColumns> columns{};
+    int historyRate{}, columnHead{}, columnCount{}, hop{}, hopOffset{};
+    std::int64_t expected{}, historyEnd{};
+    Column currentColumn;
+    Spectrum spectrum;
+    Recording recording;
+    juce::AudioBuffer<float> recordBlock{channelCount, 2048};
+    int recordUsed{};
+    juce::String recordingMessage;
+    std::atomic<bool> workerShouldStop{};
+    std::thread worker;
+};
+}
