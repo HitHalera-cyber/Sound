@@ -20,8 +20,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxinerama-dev libxrandr-dev libxcursor-dev libxrender-dev
       - name: Configure
+        if: runner.os != 'Windows'
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure portable Windows x64 build
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
       - name: Build
         run: cmake --build build --config Release --parallel 2
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Smoke-test Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath (Resolve-Path 'build/Sound_artefacts/Release/Sound.exe') -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+            if ($app.HasExited) { throw "Sound exited during startup with code $($app.ExitCode)" }
+          } finally {
+            if (!$app.HasExited) {
+              if (!$app.CloseMainWindow() -or !$app.WaitForExit(3000)) { $app.Kill() }
+            }
+          }
+      - name: Upload Windows executable
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sound-Windows-x64
+          path: build/Sound_artefacts/Release/Sound.exe
+          if-no-files-found: error
