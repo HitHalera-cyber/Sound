@@ -189,6 +189,8 @@ void AudioEngine::run()
         {
             const std::lock_guard lock(captureMutex);
             count = captured.read(2048, [this](const Frame& frame, auto) { consume(frame); });
+            if (recording.writer)
+                recordFrames.store(recording.frames, std::memory_order_relaxed);
             if (recording.writer && recording.end >= 0
                 && (expected >= recording.end || (count == 0 && inputChannels() == 0)))
                 finishRecording(true);
@@ -212,6 +214,8 @@ void AudioEngine::resetHistory(int newRate, std::int64_t index)
     historyEnd = index;
     currentColumn = {};
     spectrum.reset();
+    microphoneSpectrum.reset();
+    microphoneColumn = {};
 }
 
 void AudioEngine::consume(const Frame& frame)
@@ -219,7 +223,7 @@ void AudioEngine::consume(const Frame& frame)
     if (recording.writer && frame.index >= recording.first && frame.rate != recording.rate)
         finishRecording(true, ru(" / частота дискретизации изменилась"));
 
-    if (recording.writer && frame.index > expected && expected >= recording.first)
+    if (recording.writer && !recording.paused && frame.index > expected && expected >= recording.first)
         recording.gap = true;
     if (frame.rate != historyRate || frame.index != expected)
         resetHistory(frame.rate, frame.index);
@@ -229,9 +233,11 @@ void AudioEngine::consume(const Frame& frame)
     currentColumn.low = std::min({currentColumn.low, frame.left, frame.right});
     currentColumn.high = std::max({currentColumn.high, frame.left, frame.right});
     spectrum.push(frame.left, frame.right);
+    microphoneSpectrum.push(frame.rawLeft, frame.rawRight);
     if (++hopOffset == hop)
     {
         spectrum.render(currentColumn, historyRate);
+        microphoneSpectrum.render(microphoneColumn, historyRate);
         columns[static_cast<std::size_t>(columnHead)] = currentColumn;
         columnHead = (columnHead + 1) % historyColumns;
         columnCount = std::min(columnCount + 1, historyColumns);
@@ -240,11 +246,17 @@ void AudioEngine::consume(const Frame& frame)
         currentColumn = {};
     }
 
-    if (recording.writer && frame.index >= recording.first
+    while (recording.writer && !recording.pauseChanges.empty() && frame.index >= recording.pauseChanges.front().first)
+    {
+        recording.paused = recording.pauseChanges.front().second;
+        recording.pauseChanges.pop_front();
+    }
+    if (recording.writer && !recording.paused && frame.index >= recording.first
         && (recording.end < 0 || frame.index < recording.end))
     {
         recordBlock.setSample(0, recordUsed, frame.left);
         recordBlock.setSample(1, recordUsed++, frame.right);
+        ++recording.frames;
         if (recordUsed == recordBlock.getNumSamples())
             flushRecording(recordUsed);
     }
@@ -270,6 +282,16 @@ std::optional<Timeline> AudioEngine::liveTimeline(std::int64_t& lastFrame)
 
     lastFrame = historyEnd;
     return makeTimeline();
+}
+
+std::optional<AudioEngine::InputView> AudioEngine::inputSpectrum(std::int64_t& lastFrame)
+{
+    const std::unique_lock lock(captureMutex, std::try_to_lock);
+    if (!lock.owns_lock() || lastFrame == historyEnd || historyRate <= 0)
+        return std::nullopt;
+
+    lastFrame = historyEnd;
+    return InputView{microphoneColumn.spectrum, historyRate};
 }
 
 CaptureView AudioEngine::freeze()
@@ -312,8 +334,14 @@ bool AudioEngine::startRecording(const juce::File& destination, int bits)
     const std::lock_guard lock(captureMutex);
     if (recording.writer)
         return false;
-    recording = {std::move(file), std::move(writer), std::max(expected, published.load()), -1, currentRate, false};
-    recordingActive.store(true);
+    recording.file = std::move(file);
+    recording.writer = std::move(writer);
+    recording.first = std::max(expected, published.load());
+    recording.rate = currentRate;
+    recordingResult.reset();
+    recordFrames.store(0, std::memory_order_relaxed);
+    recordRate.store(currentRate, std::memory_order_relaxed);
+    recordState.store(RecordState::capturing);
     recordUsed = 0;
     return true;
 }
@@ -321,8 +349,25 @@ bool AudioEngine::startRecording(const juce::File& destination, int bits)
 void AudioEngine::stopRecording()
 {
     const std::lock_guard lock(captureMutex);
-    if (recording.writer)
+    if (recording.writer && recording.end < 0)
+    {
         recording.end = std::max(expected, published.load());
+        recordState.store(RecordState::finalising);
+    }
+}
+
+void AudioEngine::toggleRecordingPause()
+{
+    const std::lock_guard lock(captureMutex);
+    if (!recording.writer || recording.end >= 0)
+        return;
+    const auto paused = recordState.load() == RecordState::capturing;
+    const auto boundary = std::max(expected, published.load());
+    if (!recording.pauseChanges.empty() && recording.pauseChanges.back().first == boundary)
+        recording.pauseChanges.back().second = paused;
+    else
+        recording.pauseChanges.emplace_back(boundary, paused);
+    recordState.store(paused ? RecordState::paused : RecordState::capturing);
 }
 
 void AudioEngine::flushRecording(int frames)
@@ -342,17 +387,25 @@ void AudioEngine::finishRecording(bool success, juce::String suffix)
     recording.writer.reset();
     if (success)
         success = recording.file->overwriteTargetFileWithTemporary();
-    recordingMessage = success ? ru("Сохранено  ") + recording.file->getTargetFile().getFileName() + suffix
+    auto message = success ? ru("Сохранено  ") + recording.file->getTargetFile().getFileName() + suffix
                                : ru("Не удалось сохранить запись");
     if (success && recording.gap)
-        recordingMessage += ru(" / часть кадров потеряна при записи");
+        message += ru(" / часть кадров потеряна при записи");
+    recordFrames.store(recording.frames, std::memory_order_relaxed);
+    recordingResult = RecordResult{std::move(message), success};
     recording = {};
-    recordingActive.store(false);
+    recordState.store(RecordState::idle);
 }
 
-juce::String AudioEngine::takeRecordingMessage()
+int AudioEngine::recordingSeconds() const
+{
+    const auto frames = recordFrames.load(std::memory_order_relaxed);
+    return static_cast<int>(frames / std::max(1, recordRate.load(std::memory_order_relaxed)));
+}
+
+std::optional<AudioEngine::RecordResult> AudioEngine::takeRecordingResult()
 {
     const std::unique_lock lock(captureMutex, std::try_to_lock);
-    return lock.owns_lock() ? std::exchange(recordingMessage, {}) : juce::String{};
+    return lock.owns_lock() ? std::exchange(recordingResult, {}) : std::nullopt;
 }
 }

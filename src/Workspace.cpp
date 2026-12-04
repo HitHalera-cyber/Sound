@@ -139,6 +139,75 @@ private:
     juce::TextButton apply{ru("Обработать")};
 };
 
+class NoisePanel final : public juce::Component
+{
+public:
+    NoisePanel()
+    {
+        for (auto* component : std::initializer_list<juce::Component*>{&hint, &modeLabel, &amountLabel, &mode, &amount, &restore, &apply})
+            addAndMakeVisible(component);
+        modeLabel.setText(ru("Профиль"), juce::dontSendNotification);
+        amountLabel.setText(ru("Сила"), juce::dontSendNotification);
+        mode.addItem(ru("Определить автоматически"), 1);
+        mode.addItem(ru("Выделенный участок чистого фона"), 2);
+        mode.setSelectedId(1, juce::dontSendNotification);
+        amount.setSliderStyle(juce::Slider::LinearHorizontal);
+        amount.setTextBoxStyle(juce::Slider::TextBoxRight, false, 70, 24);
+        amount.setRange(10.0, 100.0, 1.0);
+        amount.setTextValueSuffix(" %");
+        amount.setValue(65.0);
+        amount.setDoubleClickReturnValue(true, 65.0);
+        apply.onClick = [this]
+        {
+            if (onApply) onApply(static_cast<float>(amount.getValue()) / 100.0f, mode.getSelectedId() == 2);
+        };
+        restore.onClick = [this] { if (onRestore) onRestore(); };
+        setSize(535, 200);
+    }
+
+    void configure(bool hasProfile, bool canRestore)
+    {
+        mode.setItemEnabled(2, hasProfile);
+        mode.setSelectedId(1, juce::dontSendNotification);
+        restore.setVisible(canRestore);
+        hint.setText(hasProfile
+            ? ru("Фоновая обработка всей записи. Выбирай профиль по выделению, только если в нём слышен один шум.")
+            : ru("Убирает постоянный фон из записи. Для точного профиля сначала выдели хотя бы 0,2 с чистого шума."),
+            juce::dontSendNotification);
+    }
+
+    void resized() override
+    {
+        auto body = getLocalBounds().reduced(14);
+        hint.setBounds(body.removeFromTop(52));
+        auto row = body.removeFromTop(34);
+        modeLabel.setBounds(row.removeFromLeft(100));
+        mode.setBounds(row.reduced(0, 2));
+        row = body.removeFromTop(37);
+        amountLabel.setBounds(row.removeFromLeft(100));
+        amount.setBounds(row);
+        row = body.removeFromBottom(31);
+        apply.setBounds(row.removeFromRight(138));
+        restore.setBounds(row.removeFromLeft(168));
+    }
+
+    std::function<void(float, bool)> onApply;
+    std::function<void()> onRestore;
+
+private:
+    juce::Label hint, modeLabel, amountLabel;
+    juce::ComboBox mode;
+    juce::Slider amount;
+    juce::TextButton restore{ru("Вернуть до обработки")}, apply{ru("Убрать шум")};
+};
+
+juce::String displayTime(int seconds)
+{
+    const auto minutes = seconds / 60;
+    const auto rest = seconds % 60;
+    return juce::String(minutes).paddedLeft('0', 2) + ":" + juce::String(rest).paddedLeft('0', 2);
+}
+
 juce::juce_wchar shortcutKey(juce::juce_wchar character)
 {
     const auto key = juce::CharacterFunctions::toLowerCase(character);
@@ -193,6 +262,7 @@ Workspace::~Workspace()
 {
     stopTimer();
     pointEditor.reset();
+    noiseWindow.reset();
     pitchWindow.reset();
     effectsWindow.reset();
     guideWindow.reset();
@@ -241,8 +311,30 @@ void Workspace::configureWidgets()
         &cut, &normalize, &trim, &fade, &buffer, &axis, &zoneList, &bitDepth, &gain,
         &sourceLabel, &deviceLabel, &statusLabel, &eqHeading, &sampleHeading, &libraryHeading, &library, &plots,
         &pointTool, &allZones, &effectsButton, &presetButton, &dryButton, &slotA, &slotB, &pitchButton,
-        &zoomButton, &batchButton, &loop, &snap})
+        &zoomButton, &batchButton, &loop, &snap, &liveSpectrum, &noiseButton, &recordPause, &workStatus, &recordStatus})
         addAndMakeVisible(component);
+
+    for (auto* label : {&workStatus, &recordStatus})
+    {
+        label->setFont(font(12.5f, true));
+        label->setMinimumHorizontalScale(1.0f);
+    }
+    showWork(Notice::idle, ru("Живой вход · выбери файл или запиши звук"));
+    setNotice(recordStatus, recordTone, Notice::idle, ru("Запись выключена"));
+    liveSpectrum.onToggle = [this]
+    {
+        if (liveSpectrum.isExpanded()) lastInputFrame = -1;
+        resized();
+        repaint();
+    };
+    noiseButton.onClick = [this] { noiseDialog(); };
+    noiseButton.setTooltip(ru("Спектральное шумоподавление для файла или снимка. Живой вход продолжает работать."));
+    recordPause.setVisible(false);
+    recordPause.onClick = [this]
+    {
+        engine.toggleRecordingPause();
+        updateRecordingStatus();
+    };
 
     deviceLabel.setFont(font(11.0f));
     deviceLabel.setColour(juce::Label::textColourId, ink);
@@ -443,7 +535,7 @@ void Workspace::configureWidgets()
     const auto tooltipKeys = std::initializer_list<std::pair<juce::TextButton*, const char*>>{
         {&monitor, "M / Ь"}, {&record, "R / К"}, {&audition, "Пробел"}, {&open, "Ctrl/Cmd+O / Щ"},
         {&exportSource, "Ctrl/Cmd+E / У"}, {&live, "L / Д"}, {&create, "S / Ы"}, {&guide, "F1"},
-        {&regions, "1"}, {&bands, "Ctrl/Shift + щелчок или перетаскивание"}, {&draw, "3"}, {&pointTool, "4: колесо меняет ширину, двойной щелчок удаляет"}, {&removeZone, "Delete"},
+        {&regions, "1"}, {&bands, "Ctrl/Shift + щелчок или перетаскивание"}, {&draw, "3 · рисуй общую окраску: выше 0 дБ усиливает, ниже приглушает"}, {&pointTool, "4: колесо меняет ширину, двойной щелчок удаляет"}, {&removeZone, "Delete"},
         {&playSample, "P / З"}, {&exportSample, "Ctrl/Cmd+Shift+E / У"}, {&clearCurve, "Shift+C / С"}};
     for (const auto& [button, key] : tooltipKeys)
         button->setTooltip(ru(key));
@@ -475,6 +567,15 @@ void Workspace::paint(juce::Graphics& g)
     g.setColour(ink);
     g.setFont(font(24.0f, true));
     g.drawText("Sound", 59, 16, 105, 34, juce::Justification::centredLeft);
+    for (const auto& [badge, state] : {std::pair{workBadge, workTone}, std::pair{recordBadge, recordTone}})
+    {
+        g.setColour(panel);
+        g.fillRoundedRectangle(badge.toFloat(), 6.0f);
+        const auto colour = state == Notice::recording || state == Notice::error ? red
+            : (state == Notice::working ? lavender : (state == Notice::ready ? mint : muted));
+        g.setColour(colour);
+        g.fillEllipse(badge.getX() + 10.0f, badge.getCentreY() - 3.5f, 7.0f, 7.0f);
+    }
     g.setColour(panel);
     g.fillRoundedRectangle(sidebar.toFloat(), 9.0f);
     g.setColour(edge);
@@ -507,11 +608,23 @@ void Workspace::resized()
     root.removeFromTop(6);
     auto processingBar = root.removeFromTop(30);
     placeRow(processingBar, {{&effectsButton, 92}, {&presetButton, 84}, {&slotA, 34}, {&slotB, 34},
-                            {&dryButton, 94}, {&pitchButton, 137}, {&zoomButton, 90}, {&loop, 73}});
-    root.removeFromTop(9);
+                            {&dryButton, 94}, {&noiseButton, 112}, {&pitchButton, 137}, {&zoomButton, 90}, {&loop, 73}});
+    root.removeFromTop(6);
+
+    auto badges = root.removeFromTop(31);
+    recordBadge = badges.removeFromRight(std::max(340, badges.getWidth() * 4 / 10));
+    badges.removeFromRight(8);
+    workBadge = badges;
+    workStatus.setBounds(workBadge.withTrimmedLeft(21).withTrimmedRight(8));
+    auto recordText = recordBadge.withTrimmedLeft(21).withTrimmedRight(5);
+    recordPause.setBounds(recordText.removeFromRight(96).reduced(0, 3));
+    recordStatus.setBounds(recordText.withTrimmedRight(4));
+    root.removeFromTop(8);
 
     sidebar = root.removeFromRight(298);
     root.removeFromRight(9);
+    liveSpectrum.setBounds(root.removeFromTop(liveSpectrum.preferredHeight()));
+    root.removeFromTop(8);
     plots.setBounds(root);
 
     auto side = sidebar.reduced(13);
@@ -616,18 +729,23 @@ void Workspace::timerCallback()
     if (!source && !frozen)
         if (auto timeline = engine.liveTimeline(lastLiveFrame))
             plots.setTimeline(std::move(*timeline));
-    if (replayAfterEdit && !engine.isPlaying() && !busy)
+    liveSpectrum.setInputAvailable(engine.inputChannels() > 0);
+    if (liveSpectrum.isExpanded())
+        if (auto latest = engine.inputSpectrum(lastInputFrame))
+            liveSpectrum.update(*latest);
+
+    const auto canWork = !busy && chooser == nullptr && juce::Component::getCurrentlyModalComponent() == nullptr;
+    if (replayAfterEdit && !engine.isPlaying() && canWork)
     {
         replayAfterEdit = false;
         previewSource();
     }
-    if (viewDeadline != 0 && juce::Time::currentTimeMillis() >= viewDeadline && !busy)
+    if (viewDeadline != 0 && juce::Time::currentTimeMillis() >= viewDeadline && canWork && !busy)
         refreshTimeline();
 
     plots.setPlayhead(engine.isPlaying() && !libraryPreview
                       ? playStart + engine.previewProgress() * (playEnd - playStart) : -1.0);
-    if (const auto completed = engine.takeRecordingMessage(); completed.isNotEmpty())
-        report(completed);
+    updateRecordingStatus();
     updateAudioStatus();
     updateControls();
 }
@@ -656,18 +774,70 @@ void Workspace::updateAudioStatus()
     deviceLabel.setText(label, juce::dontSendNotification);
 }
 
+void Workspace::setNotice(juce::Label& label, Notice& state, Notice next, const juce::String& text)
+{
+    if (state != next)
+    {
+        state = next;
+        label.setColour(juce::Label::textColourId, next == Notice::error || next == Notice::recording ? red
+            : (next == Notice::ready ? mint : (next == Notice::working ? lavender : muted)));
+        repaint(&label == &workStatus ? workBadge : recordBadge);
+    }
+    if (label.getText() != text)
+    {
+        label.setText(text, juce::dontSendNotification);
+        label.setTooltip(text);
+    }
+}
+
+void Workspace::showWork(Notice state, const juce::String& text)
+{
+    setNotice(workStatus, workTone, state, text);
+}
+
+void Workspace::updateRecordingStatus()
+{
+    using State = AudioEngine::RecordState;
+    if (auto result = engine.takeRecordingResult())
+    {
+        recordingNotice = result->message;
+        lastRecordTone = result->success ? Notice::ready : Notice::error;
+        report(result->message);
+    }
+
+    const auto state = engine.recordingState();
+    recordPause.setVisible(state == State::capturing || state == State::paused);
+    recordPause.setButtonText(state == State::paused ? ru("Продолжить") : ru("Пауза"));
+    recordStatus.setBounds(recordBadge.withTrimmedLeft(21).withTrimmedRight(recordPause.isVisible() ? 105 : 8));
+    if (state == State::finalising)
+        setNotice(recordStatus, recordTone, Notice::working, ru("Сохранение WAV…"));
+    else if (state == State::capturing || state == State::paused)
+    {
+        const auto heading = state == State::paused ? ru("Пауза")
+            : (engine.inputChannels() > 0 ? ru("Идёт запись") : ru("Нет входа"));
+        setNotice(recordStatus, recordTone, state == State::paused ? Notice::working : Notice::recording,
+                  heading + " " + displayTime(engine.recordingSeconds()) + ru(" · ") + recordingName);
+    }
+    else
+        setNotice(recordStatus, recordTone, lastRecordTone,
+                  recordingNotice.isEmpty() ? ru("Запись выключена") : recordingNotice);
+}
+
 void Workspace::updateControls()
 {
-    const auto recording = engine.isRecording();
+    using State = AudioEngine::RecordState;
+    const auto recording = engine.recordingState();
+    const auto activeRecording = recording == State::capturing || recording == State::paused;
     const auto playing = engine.isPlaying();
     const auto canMonitor = engine.inputChannels() > 0 && engine.outputChannels() > 0;
     if (canMonitor)
         monitor.setEnabled(true);
     monitor.setToggleState(monitoring && canMonitor, juce::dontSendNotification);
     monitor.setEnabled(canMonitor);
-    record.setButtonText(recording ? ru("Стоп записи") : ru("Запись"));
-    record.setColour(juce::TextButton::textColourOffId, recording ? red : ink);
-    record.setEnabled(recording || engine.inputChannels() > 0);
+    record.setButtonText(activeRecording ? ru("Стоп записи") : (recording == State::finalising ? ru("Сохранение…") : ru("Запись")));
+    record.setColour(juce::TextButton::textColourOffId, activeRecording ? red : ink);
+    record.setColour(juce::TextButton::buttonColourId, activeRecording ? red.withAlpha(0.13f).overlaidWith(panel.withAlpha(0.65f)) : panel);
+    record.setEnabled(activeRecording || (recording == State::idle && engine.inputChannels() > 0));
     audition.setButtonText(playing && !libraryPreview ? ru("Стоп") : ru("Слушать"));
     playSample.setButtonText(playing && libraryPreview ? ru("Стоп семпла") : ru("Слушать семпл"));
 
@@ -675,6 +845,8 @@ void Workspace::updateControls()
     const auto hasSelection = library.getSelectedRow() >= 0;
     audition.setEnabled(playing || (!busy && material && engine.outputChannels() > 0));
     create.setEnabled(!busy && material);
+    create.setButtonText(jobKind == JobKind::sample ? ru("Создаётся семпл…") : ru("Создать семпл"));
+    noiseButton.setEnabled(!busy && material);
     exportSource.setEnabled(!busy && material);
     playSample.setEnabled(playing || (!busy && hasSelection && engine.outputChannels() > 0));
     batchButton.setEnabled(!busy && hasSelection);
@@ -944,6 +1116,7 @@ void Workspace::pitchDialog()
                         return;
                     }
                     source = std::move(shifted);
+                    beforeNoise.reset();
                     frozen = true;
                     sourceLabel.setText(source->name + ru(" · тон"), juce::dontSendNotification);
                     plots.clearSelection();
@@ -958,6 +1131,100 @@ void Workspace::pitchDialog()
     pitchWindow->centreAroundComponent(this, pitchWindow->getWidth(), pitchWindow->getHeight());
     pitchWindow->setVisible(true);
     pitchWindow->enterModalState(true);
+}
+
+void Workspace::noiseDialog()
+{
+    if (busy || juce::Component::getCurrentlyModalComponent() != nullptr || !freezeCapture())
+        return;
+
+    if (!noiseWindow)
+    {
+        noiseWindow = std::make_unique<PanelWindow>(ru("Убрать шум — Sound"));
+        noiseWindow->setLookAndFeel(&theme);
+        auto panel = std::make_unique<NoisePanel>();
+        panel->onApply = [this](float strength, bool useProfile)
+        {
+            noiseWindow->closeButtonPressed();
+            NoiseReduction options{strength, {}};
+            if (useProfile && source)
+            {
+                const auto [low, high] = plots.range();
+                const auto frames = source->audio.getNumSamples();
+                options.noiseFrames = {static_cast<int>(low * frames), static_cast<int>(std::ceil(high * frames))};
+            }
+            cleanSource(options);
+        };
+        panel->onRestore = [this]
+        {
+            noiseWindow->closeButtonPressed();
+            restoreNoiseOriginal();
+        };
+        noiseWindow->setContentOwned(panel.release(), true);
+    }
+    const auto [first, end] = plots.range();
+    const auto profileSeconds = (end - first) * source->audio.getNumSamples() / source->rate;
+    static_cast<NoisePanel*>(noiseWindow->getContentComponent())->configure(plots.hasSelection() && profileSeconds >= 0.2,
+                                                                            beforeNoise != nullptr);
+    noiseWindow->centreAroundComponent(this, noiseWindow->getWidth(), noiseWindow->getHeight());
+    noiseWindow->setVisible(true);
+    noiseWindow->enterModalState(true);
+}
+
+void Workspace::cleanSource(NoiseReduction options)
+{
+    if (busy || !source) return;
+    engine.stopPreview();
+    replayAfterEdit = false;
+    ++previewRequest;
+    runJob([this, original = source, options, settings = processing, request = ++sourceRequest, version = timelineVersion]() -> Task
+    {
+        auto reduced = reduceNoise(*original, options);
+        auto timeline = reduced ? buildTimeline(*reduced, settings) : Timeline{};
+        return [this, original, reduced = std::move(reduced), timeline = std::move(timeline), request, version]() mutable
+        {
+            if (request != sourceRequest) return;
+            if (!reduced)
+            {
+                showWork(Notice::error, ru("Не удалось убрать шум"));
+                return;
+            }
+            if (!beforeNoise) beforeNoise = original;
+            source = std::move(reduced);
+            const auto title = source->name + ru(" · шум подавлен");
+            sourceLabel.setText(title, juce::dontSendNotification);
+            plots.setWaveformSource(source, true);
+            plots.setTimeline(std::move(timeline));
+            viewDeadline = version != timelineVersion ? juce::Time::currentTimeMillis() : 0;
+            ++timelineVersion;
+            showWork(Notice::ready, ru("Шумоподавление готово · ") + source->name);
+            report(ru("Пробел — прослушать. «Убрать шум» → «Вернуть до обработки» — отмена."));
+        };
+    }, JobKind::noise, ru("Шумоподавление…"));
+}
+
+void Workspace::restoreNoiseOriginal()
+{
+    if (busy || !beforeNoise) return;
+    engine.stopPreview();
+    replayAfterEdit = false;
+    ++previewRequest;
+    runJob([this, original = beforeNoise, settings = processing, request = ++sourceRequest, version = timelineVersion]() -> Task
+    {
+        auto timeline = buildTimeline(*original, settings);
+        return [this, original, timeline = std::move(timeline), request, version]() mutable
+        {
+            if (request != sourceRequest) return;
+            source = original;
+            beforeNoise.reset();
+            sourceLabel.setText(source->name, juce::dontSendNotification);
+            plots.setWaveformSource(source, true);
+            plots.setTimeline(std::move(timeline));
+            viewDeadline = version != timelineVersion ? juce::Time::currentTimeMillis() : 0;
+            ++timelineVersion;
+            showWork(Notice::ready, ru("Исходник восстановлен · ") + source->name);
+        };
+    }, JobKind::noise, ru("Восстановление исходника…"));
 }
 
 void Workspace::toggleMonitor()
@@ -977,9 +1244,11 @@ void Workspace::toggleMonitor()
 
 void Workspace::toggleRecord()
 {
-    if (engine.isRecording())
+    if (engine.recordingState() != AudioEngine::RecordState::idle)
     {
         engine.stopRecording();
+        updateRecordingStatus();
+        updateControls();
         return;
     }
     if (engine.inputChannels() == 0)
@@ -990,9 +1259,18 @@ void Workspace::toggleRecord()
                [this](const juce::File& selected)
                {
                    if (engine.startRecording(selected, bitDepth.getSelectedId()))
-                       report(ru("Запись обработанного входа в ") + selected.getFileName());
+                   {
+                       recordingName = selected.getFileName();
+                       report(ru("Запись обработанного входа в ") + recordingName);
+                   }
                    else
-                       report(ru("Не удалось начать запись"));
+                   {
+                       recordingNotice = ru("Не удалось начать запись");
+                       lastRecordTone = Notice::error;
+                       report(recordingNotice);
+                   }
+                   updateRecordingStatus();
+                   updateControls();
                });
 }
 
@@ -1041,6 +1319,12 @@ void Workspace::chooseTool(Plots::Tool tool)
     draw.setToggleState(tool == Plots::Tool::draw, juce::dontSendNotification);
     pointTool.setToggleState(tool == Plots::Tool::point, juce::dontSendNotification);
     plots.setTool(tool);
+    if (tool == Plots::Tool::draw)
+        report(ru("Кривая ЭК рисует широкую окраску звука. Выше 0 дБ — усиление, ниже — приглушение."));
+    if (tool == Plots::Tool::point)
+        report(ru("Точки ЭК меняют отдельные частоты. Правый щелчок — точные параметры."));
+    if (tool == Plots::Tool::band)
+        report(ru("Зоны ЭК обрабатывают целые диапазоны. Удерживай Ctrl или Shift для нескольких зон."));
 }
 
 void Workspace::refreshTimeline()
@@ -1080,18 +1364,22 @@ void Workspace::openFile()
                    ++timelineVersion;
                    if (!clip)
                    {
+                       showWork(Notice::error, ru("Файл не загружен"));
                        report(ru("Не удалось открыть файл. Выберите WAV, AIFF, FLAC или Ogg Vorbis (моно или стерео)."));
                        return;
                    }
                    source = std::move(clip);
+                   beforeNoise.reset();
                    plots.setWaveformSource(source);
                    frozen = false;
                    sourceLabel.setText(source->name, juce::dontSendNotification);
                    plots.clearSelection();
                    plots.setTimeline(std::move(timeline));
+                   showWork(Notice::ready, ru("Загружен · ") + source->name + ru(" · ")
+                            + juce::String(source->audio.getNumSamples() / source->rate, 1) + ru(" с"));
                    report(ru("Файл загружен. Выделите участок, чтобы создать семпл."));
                };
-           });
+           }, JobKind::importing, ru("Загрузка файла… · ") + file.getFileName());
        });
 }
 
@@ -1102,6 +1390,8 @@ void Workspace::goLive()
     ++previewRequest;
     engine.stopPreview();
     source.reset();
+    beforeNoise.reset();
+    showWork(Notice::idle, ru("Живой вход · выбери файл или запиши звук"));
     replayAfterEdit = false;
     plots.setWaveformSource({});
     frozen = false;
@@ -1130,6 +1420,7 @@ bool Workspace::freezeCapture()
     frozen = true;
     plots.setTimeline(std::move(capture.timeline));
     sourceLabel.setText(ru("Снимок входа"), juce::dontSendNotification);
+    showWork(Notice::ready, ru("Снимок готов · редактирование"));
     report(ru("Снимок входа. S / Ы создаёт семпл."));
     return true;
 }
@@ -1160,12 +1451,17 @@ void Workspace::createSample()
             if (saved)
             {
                 refreshLibrary(file);
+                showWork(Notice::ready, ru("Семпл готов · ") + file.getFileNameWithoutExtension());
                 report(ru("Добавлено в библиотеку  /  ") + file.getFileNameWithoutExtension());
             }
             else
-                report(hasResult ? ru("Не удалось сохранить семпл") : ru("После обрезки тишины выделение пустое"));
+            {
+                const auto message = hasResult ? ru("Не удалось сохранить семпл") : ru("После обрезки тишины выделение пустое");
+                showWork(Notice::error, message);
+                report(message);
+            }
         };
-    });
+    }, JobKind::sample, ru("Создаётся семпл…"));
 }
 
 void Workspace::previewSource()
@@ -1327,12 +1623,15 @@ void Workspace::chooseFile(bool save, juce::String title, juce::File start, juce
     });
 }
 
-void Workspace::runJob(Job job)
+void Workspace::runJob(Job job, JobKind kind, juce::String activity)
 {
     busy = true;
+    jobKind = kind;
+    if (kind != JobKind::background)
+        showWork(Notice::working, activity);
     updateControls();
     juce::Component::SafePointer<Workspace> safe(this);
-    jobs.addJob(std::function<void()>([safe, job = std::move(job)]
+    jobs.addJob(std::function<void()>([safe, job = std::move(job), kind]
     {
         Task complete;
         try
@@ -1341,13 +1640,20 @@ void Workspace::runJob(Job job)
         }
         catch (const std::exception&)
         {
-            complete = [safe] { if (safe != nullptr) safe->report(ru("Не удалось обработать аудио")); };
+            complete = [safe, kind]
+            {
+                if (safe == nullptr) return;
+                const auto message = ru("Не удалось обработать аудио");
+                if (kind != JobKind::background) safe->showWork(Notice::error, message);
+                safe->report(message);
+            };
         }
         juce::MessageManager::callAsync([safe, complete = std::move(complete)]
         {
             if (safe != nullptr)
             {
                 safe->busy = false;
+                safe->jobKind = JobKind::background;
                 if (complete) complete();
                 safe->updateControls();
             }

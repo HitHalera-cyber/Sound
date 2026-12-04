@@ -3,6 +3,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include "Timeline.h"
 #include "Ring.h"
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -43,10 +44,20 @@ public:
 
     CaptureView freeze();
     std::optional<Timeline> liveTimeline(std::int64_t& lastFrame);
+    struct InputView
+    {
+        std::array<std::uint8_t, frequencyBands> spectrum{};
+        int rate{};
+    };
+    std::optional<InputView> inputSpectrum(std::int64_t& lastFrame);
     bool startRecording(const juce::File& destination, int bits);
     void stopRecording();
-    bool isRecording() const { return recordingActive.load(); }
-    juce::String takeRecordingMessage();
+    void toggleRecordingPause();
+    enum class RecordState { idle, capturing, paused, finalising };
+    struct RecordResult { juce::String message; bool success{}; };
+    RecordState recordingState() const { return recordState.load(); }
+    int recordingSeconds() const;
+    std::optional<RecordResult> takeRecordingResult();
     unsigned droppedFrames() const { return dropped.load(std::memory_order_relaxed); }
 
 private:
@@ -58,6 +69,9 @@ private:
         std::int64_t first{}, end{-1};
         int rate{};
         bool gap{};
+        std::int64_t frames{};
+        std::deque<std::pair<std::int64_t, bool>> pauseChanges;
+        bool paused{};
     };
 
     void audioDeviceAboutToStart(juce::AudioIODevice*) override;
@@ -76,7 +90,10 @@ private:
     Ring<Frame, 65536> captured;
     Ring<EqCommand, 16> commands;
     std::atomic<int> rate{}, inputs{}, outputs{}, progress{};
-    std::atomic<bool> monitoring{}, quiet{true}, previewStop{}, previewLoop{}, recordingActive{};
+    std::atomic<bool> monitoring{}, quiet{true}, previewStop{}, previewLoop{};
+    std::atomic<RecordState> recordState{RecordState::idle};
+    std::atomic<int> recordRate{};
+    std::atomic<std::int64_t> recordFrames{};
     std::atomic<unsigned> dropped{}, version{};
     std::atomic<float> monitorLevel{juce::Decibels::decibelsToGain(defaultMonitoringDb)};
     static_assert(std::atomic<float>::is_always_lock_free);
@@ -104,11 +121,12 @@ private:
     int historyRate{}, columnHead{}, columnCount{}, hop{}, hopOffset{};
     std::int64_t expected{}, historyEnd{};
     Column currentColumn;
-    Spectrum spectrum;
+    Spectrum spectrum, microphoneSpectrum;
+    Column microphoneColumn;
     Recording recording;
     juce::AudioBuffer<float> recordBlock{channelCount, 2048};
     int recordUsed{};
-    juce::String recordingMessage;
+    std::optional<RecordResult> recordingResult;
     std::atomic<bool> workerShouldStop{};
     std::thread worker;
 };

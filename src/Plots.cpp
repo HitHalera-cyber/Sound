@@ -46,11 +46,14 @@ void Plots::setProcessing(const Processing& next, std::bitset<maxZones> selected
     repaint();
 }
 
-void Plots::setWaveformSource(ClipPtr clip)
+void Plots::setWaveformSource(ClipPtr clip, bool preserveZoom)
 {
     waveformSource = std::move(clip);
-    viewStart = 0.0;
-    viewEnd = 1.0;
+    if (!preserveZoom)
+    {
+        viewStart = 0.0;
+        viewEnd = 1.0;
+    }
     repaint();
 }
 
@@ -141,9 +144,14 @@ void Plots::setPlayhead(double unit)
     repaint();
 }
 
+bool Plots::hasSelection() const
+{
+    return std::abs(timeStart - timeEnd) >= 0.00000001;
+}
+
 std::pair<double, double> Plots::range() const
 {
-    if (std::abs(timeStart - timeEnd) < 0.00000001)
+    if (!hasSelection())
         return {0.0, 1.0};
     return std::minmax(timeStart, timeEnd);
 }
@@ -345,7 +353,7 @@ void Plots::paintSelections(juce::Graphics& g) const
 
 void Plots::paint(juce::Graphics& g)
 {
-    for (const auto& [bounds, name] : {std::pair{spectrumPanel, ru("Спектр")},
+    for (const auto& [bounds, name] : {std::pair{spectrumPanel, ru("Спектр редактора")},
                                       std::pair{spectrogramPanel, ru("Спектрограмма")}, std::pair{wavePanel, viewEnd - viewStart < 1.0 ? ru("Исходная волна · масштаб") : ru("Волновая форма")}})
     {
         g.setColour(panel);
@@ -430,6 +438,22 @@ void Plots::paint(juce::Graphics& g)
         }
     }
 
+    if (tool == Tool::draw || tool == Tool::point)
+    {
+        const auto zeroY = spectrumArea.getY() + spectrumArea.getHeight() / 6;
+        g.setColour(lavender.withAlpha(0.50f));
+        g.drawHorizontalLine(zeroY, static_cast<float>(spectrumArea.getX()), static_cast<float>(spectrumArea.getRight()));
+        g.setColour(lavender);
+        g.setFont(font(11.0f));
+        g.drawText(ru("0 дБ — без изменений"), spectrumArea.getRight() - 150, zeroY - 15, 145, 14,
+                   juce::Justification::centredRight);
+    }
+    g.setFont(font(11.0f));
+    g.setColour(quietInk);
+    g.drawText(ru("Частоты во времени"), spectrogramPanel.withHeight(32).withTrimmedRight(16), juce::Justification::centredRight);
+    g.drawText(ru("Амплитуда во времени · границы нарезки"), wavePanel.withHeight(32).withTrimmedRight(16),
+               juce::Justification::centredRight);
+
     paintSelections(g);
     if (processing.eq.count != 0 || design.count != 0 || tool == Tool::draw || tool == Tool::point)
     {
@@ -449,7 +473,7 @@ void Plots::paint(juce::Graphics& g)
                        spectrumPanel.withHeight(32), juce::Justification::centred);
         }
         g.setFont(font(10.5f));
-        g.drawText(ru("ЭК  +12 / −60 дБ"), spectrumPanel.withHeight(32).withTrimmedLeft(94), juce::Justification::centredLeft);
+        g.drawText(ru("ЭК  +12 / −60 дБ"), spectrumPanel.withHeight(32).withTrimmedLeft(149), juce::Justification::centredLeft);
     }
 
     g.setColour(quietInk);
@@ -463,6 +487,19 @@ void Plots::paint(juce::Graphics& g)
                        50, 16, juce::Justification::centred);
         }
     }
+}
+
+void Plots::mouseMove(const juce::MouseEvent& event)
+{
+    const auto at = event.getPosition();
+    if (wavePanel.withHeight(32).contains(at))
+        setTooltip(ru("Волновая форма показывает громкие и тихие места. Выдели по горизонтали участок для нарезки."));
+    else if (spectrogramPanel.withHeight(32).contains(at))
+        setTooltip(ru("Спектрограмма показывает, когда звучат частоты. Длинная горизонтальная линия — постоянный тон, короткая вертикальная — щелчок или резкий удар."));
+    else if (spectrumPanel.withHeight(32).contains(at))
+        setTooltip(ru("Спектр показывает текущие частоты рабочего источника. Фиолетовая линия показывает, как эквалайзер их усиливает или приглушает."));
+    else
+        setTooltip({});
 }
 
 void Plots::mouseDown(const juce::MouseEvent& event)

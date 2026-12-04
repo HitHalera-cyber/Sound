@@ -4,25 +4,28 @@
 #include "AudioEngine.h"
 #include "Russian.h"
 #include "EffectsPanel.h"
+#include "LiveSpectrum.h"
+#include "NoiseReduction.h"
 #include <bitset>
 #include <functional>
 
 namespace sound
 {
-class Plots final : public juce::Component
+class Plots final : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     enum class Tool { region, band, draw, point };
 
     void setTimeline(Timeline);
     void setProcessing(const Processing&, std::bitset<maxZones> selected);
-    void setWaveformSource(ClipPtr clip);
+    void setWaveformSource(ClipPtr clip, bool preserveZoom = false);
     void toggleZoom();
     void setTool(Tool mode);
     void setLogarithmic(bool useLog);
     void clearSelection();
     void setPlayhead(double unit);
     std::pair<double, double> range() const;
+    bool hasSelection() const;
 
     std::function<bool()> beginRegion;
     std::function<void(double, double, bool)> addZone;
@@ -33,6 +36,7 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseMove(const juce::MouseEvent&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
@@ -86,11 +90,16 @@ private:
     using Task = std::function<void()>;
     using Job = std::function<Task()>;
     using FileAction = std::function<void(const juce::File&)>;
+    enum class Notice { idle, working, ready, error, recording };
+    enum class JobKind { background, importing, sample, noise };
 
     void initialiseAudio(bool permitted);
     void configureWidgets();
     void timerCallback() override;
     void updateAudioStatus();
+    void updateRecordingStatus();
+    void setNotice(juce::Label&, Notice& state, Notice next, const juce::String& text);
+    void showWork(Notice, const juce::String&);
     void updateControls();
     void updateBufferOptions();
     void openDeviceSettings();
@@ -98,6 +107,9 @@ private:
     void openEffects();
     void pointDialog(int index);
     void pitchDialog();
+    void noiseDialog();
+    void cleanSource(NoiseReduction options);
+    void restoreNoiseOriginal();
     void presetMenu();
     void switchSlot(int slot);
     void exportBatch();
@@ -118,7 +130,7 @@ private:
     void exportAudio(bool fromLibrary);
     void chooseFile(bool save, juce::String title, juce::File start, juce::String wildcard,
                     FileAction, juce::String extension = "wav", bool directory = false);
-    void runJob(Job);
+    void runJob(Job, JobKind = JobKind::background, juce::String activity = {});
     void refreshLibrary(const juce::File& select = {});
     void report(juce::String message);
 
@@ -130,6 +142,7 @@ private:
     juce::LookAndFeel_V4 theme;
     AudioEngine engine;
     Plots plots;
+    LiveSpectrum liveSpectrum;
     Processing processing, otherSlot;
     std::bitset<maxZones> selectedZones;
     int activeSlot{}, currentRate{}, pendingBuffer{};
@@ -138,15 +151,19 @@ private:
     double playStart{}, playEnd{1.0};
     unsigned previewRequest{};
     juce::int64 viewDeadline{};
-    std::int64_t lastLiveFrame{-1};
+    std::int64_t lastLiveFrame{-1}, lastInputFrame{-1};
     unsigned timelineVersion{}, sourceRequest{};
-    juce::Rectangle<int> sidebar;
-    ClipPtr source;
+    juce::Rectangle<int> sidebar, workBadge, recordBadge;
+    ClipPtr source, beforeNoise;
+    JobKind jobKind{JobKind::background};
+    Notice workTone{Notice::idle}, recordTone{Notice::idle};
+    juce::String recordingName, recordingNotice;
+    Notice lastRecordTone{Notice::idle};
     juce::ThreadPool jobs{1};
     juce::File libraryPath;
     juce::Array<juce::File> libraryFiles;
     std::unique_ptr<juce::FileChooser> chooser;
-    std::unique_ptr<juce::DialogWindow> settingsWindow, guideWindow, effectsWindow, pitchWindow;
+    std::unique_ptr<juce::DialogWindow> settingsWindow, guideWindow, effectsWindow, pitchWindow, noiseWindow;
     std::unique_ptr<juce::AlertWindow> pointEditor;
     juce::TooltipWindow tooltips{this, 600};
 
@@ -159,10 +176,12 @@ private:
     juce::TextButton pointTool{ru("Точки ЭК")}, allZones{ru("Все зоны")};
     juce::TextButton effectsButton{ru("Эффекты")}, presetButton{ru("Пресеты")}, dryButton{ru("Исходный")};
     juce::TextButton slotA{"A"}, slotB{"B"}, pitchButton{ru("Тон и форманты")};
+    juce::TextButton noiseButton{ru("Убрать шум")}, recordPause{ru("Пауза")};
     juce::TextButton zoomButton{ru("Масштаб")}, batchButton{ru("Пакетный экспорт")};
     juce::ToggleButton loop{ru("Цикл")}, snap{ru("По нулю")};
     juce::ComboBox buffer, axis, zoneList, bitDepth;
     juce::Slider gain;
+    juce::Label workStatus, recordStatus;
     juce::Label sourceLabel, deviceLabel, statusLabel, eqHeading, sampleHeading, libraryHeading;
     juce::ListBox library;
 };
