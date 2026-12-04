@@ -1,4 +1,5 @@
 #include "Workspace.h"
+#include <SoundManual.h>
 
 namespace sound
 {
@@ -15,8 +16,8 @@ juce::Font font(float height, bool bold = false)
 
 juce::String frequencyText(double hz)
 {
-    return hz < 1000.0 ? juce::String(juce::roundToInt(hz)) + " Hz"
-                        : juce::String(hz / 1000.0, std::fmod(hz, 1000.0) < 0.1 ? 0 : 1) + " kHz";
+    return hz < 1000.0 ? juce::String(juce::roundToInt(hz)) + ru(" Гц")
+                        : juce::String(hz / 1000.0, std::fmod(hz, 1000.0) < 0.1 ? 0 : 1) + ru(" кГц");
 }
 
 juce::File dataDirectory()
@@ -26,10 +27,13 @@ juce::File dataDirectory()
         : juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)).getChildFile("Sound");
 }
 
-class SettingsWindow final : public juce::DialogWindow
+class PanelWindow final : public juce::DialogWindow
 {
 public:
-    SettingsWindow() : DialogWindow("Audio settings", background, true, true) {}
+    explicit PanelWindow(juce::String title) : DialogWindow(std::move(title), background, true, true)
+    {
+        setUsingNativeTitleBar(true);
+    }
 
     void closeButtonPressed() override
     {
@@ -37,6 +41,72 @@ public:
         setVisible(false);
     }
 };
+
+class AudioSettingsPanel final : public juce::Component
+{
+public:
+    explicit AudioSettingsPanel(AudioEngine& engine)
+        : selector(engine.devices(), 0, channelCount, 0, channelCount, false, false, false, false)
+    {
+        addAndMakeVisible(levelLabel);
+        addAndMakeVisible(level);
+        addAndMakeVisible(hint);
+        selectorView.setViewedComponent(&selector, false);
+        selectorView.setScrollBarsShown(true, false);
+        addAndMakeVisible(selectorView);
+
+        levelLabel.setText(ru("Громкость мониторинга"), juce::dontSendNotification);
+        levelLabel.attachToComponent(&level, true);
+        level.setSliderStyle(juce::Slider::LinearHorizontal);
+        level.setTextBoxStyle(juce::Slider::TextBoxRight, false, 70, 25);
+        level.setRange(-60.0, 0.0, 1.0);
+        level.setTextValueSuffix(ru(" дБ"));
+        level.setValue(AudioEngine::defaultMonitoringDb, juce::dontSendNotification);
+        level.setDoubleClickReturnValue(true, AudioEngine::defaultMonitoringDb);
+        level.onValueChange = [&engine, this] { engine.setMonitoringLevel(static_cast<float>(level.getValue())); };
+        hint.setText(ru("Для раздельного входа и выхода в Windows выберите Windows Audio. ASIO использует каналы выбранного интерфейса."),
+                     juce::dontSendNotification);
+        hint.setFont(font(13.0f));
+        hint.setMinimumHorizontalScale(1.0f);
+        hint.setColour(juce::Label::textColourId, muted);
+        setSize(620, 480);
+    }
+
+    void resized() override
+    {
+        auto body = getLocalBounds();
+        auto levelRow = body.removeFromTop(50).reduced(18, 12);
+        levelRow.removeFromLeft(198);
+        level.setBounds(levelRow);
+        hint.setBounds(body.removeFromBottom(52).reduced(12, 4));
+        selectorView.setBounds(body);
+        selector.setSize(body.getWidth() - selectorView.getScrollBarThickness(), body.getHeight());
+    }
+
+private:
+    juce::AudioDeviceSelectorComponent selector;
+    juce::Viewport selectorView;
+    juce::Slider level;
+    juce::Label levelLabel, hint;
+};
+
+juce::juce_wchar shortcutKey(juce::juce_wchar character)
+{
+    const auto key = juce::CharacterFunctions::toLowerCase(character);
+    switch (key)
+    {
+        case U'ь': return 'm';
+        case U'к': return 'r';
+        case U'ы': return 's';
+        case U'з': return 'p';
+        case U'д': return 'l';
+        case U'в': return 'd';
+        case U'с': return 'c';
+        case U'щ': return 'o';
+        case U'у': return 'e';
+        default: return key;
+    }
+}
 
 void placeRow(juce::Rectangle<int> row, std::initializer_list<std::pair<juce::Component*, int>> items)
 {
@@ -73,6 +143,7 @@ Workspace::Workspace()
 Workspace::~Workspace()
 {
     stopTimer();
+    guideWindow.reset();
     settingsWindow.reset();
     const auto folder = libraryPath.getParentDirectory();
     if (const auto setup = engine.devices().createStateXml(); setup && folder.createDirectory().wasOk())
@@ -86,9 +157,9 @@ void Workspace::initialiseAudio(bool permitted)
     const auto savedSetup = juce::XmlDocument::parse(libraryPath.getParentDirectory().getChildFile("Audio settings.xml"));
     const auto error = engine.open(permitted, savedSetup.get());
     if (error.isNotEmpty())
-        report(error + "  /  Open Audio settings to choose a device");
+        report(error + ru("  /  Выберите устройство в «Вход / выход»"));
     else if (!permitted)
-        report("Microphone access is disabled in system settings");
+        report(ru("Доступ к микрофону отключён в настройках системы"));
     updateBufferOptions();
     updateControls();
 }
@@ -113,7 +184,7 @@ void Workspace::configureWidgets()
     setLookAndFeel(&theme);
 
     for (auto* component : std::initializer_list<juce::Component*>{
-        &live, &open, &device, &monitor, &record, &audition, &exportSource,
+        &live, &open, &device, &guide, &monitor, &record, &audition, &exportSource,
         &regions, &bands, &draw, &removeZone, &clearCurve, &create, &playSample, &exportSample,
         &cut, &normalize, &trim, &fade, &buffer, &axis, &zoneList, &bitDepth, &gain,
         &sourceLabel, &deviceLabel, &statusLabel, &eqHeading, &sampleHeading, &libraryHeading, &library, &plots})
@@ -122,31 +193,31 @@ void Workspace::configureWidgets()
     deviceLabel.setFont(font(11.0f));
     deviceLabel.setColour(juce::Label::textColourId, ink);
     deviceLabel.setJustificationType(juce::Justification::centredRight);
-    deviceLabel.setTooltip("~ms: total input and output latency reported by the driver. "
-                           "2 periods: buffer duration only, when driver latency is unavailable.");
+    deviceLabel.setTooltip(ru("~мс — суммарная задержка по данным драйвера. "
+                              "2 пер. — длительность двух периодов буфера, если данных драйвера недостаточно."));
     statusLabel.setFont(font(11.5f));
     statusLabel.setColour(juce::Label::textColourId, muted);
     sourceLabel.setFont(font(13.0f, true));
-    sourceLabel.setText("Live input", juce::dontSendNotification);
-    eqHeading.setText("Frequency editing", juce::dontSendNotification);
-    sampleHeading.setText("Sample capture", juce::dontSendNotification);
-    libraryHeading.setText("Sample library", juce::dontSendNotification);
+    sourceLabel.setText(ru("Живой вход"), juce::dontSendNotification);
+    eqHeading.setText(ru("Обработка частот"), juce::dontSendNotification);
+    sampleHeading.setText(ru("Создание семпла"), juce::dontSendNotification);
+    libraryHeading.setText(ru("Библиотека семплов"), juce::dontSendNotification);
     for (auto* label : {&eqHeading, &sampleHeading, &libraryHeading})
         label->setFont(font(14.5f, true));
 
     gain.setSliderStyle(juce::Slider::LinearHorizontal);
     gain.setTextBoxStyle(juce::Slider::TextBoxRight, false, 66, 24);
     gain.setRange(-60, 12, 0.1);
-    gain.setTextValueSuffix(" dB");
+    gain.setTextValueSuffix(ru(" дБ"));
     gain.setDoubleClickReturnValue(true, 0.0);
-    zoneList.setTextWhenNothingSelected("Select a zone");
+    zoneList.setTextWhenNothingSelected(ru("Выберите зону"));
     zoneList.onChange = [this] { activeZone = zoneList.getSelectedId() - 1; updateZone(); };
 
-    axis.addItem("Log scale", 1);
-    axis.addItem("Linear scale", 2);
+    axis.addItem(ru("Лог. шкала"), 1);
+    axis.addItem(ru("Лин. шкала"), 2);
     axis.setSelectedId(1, juce::dontSendNotification);
     axis.onChange = [this] { plots.setLogarithmic(axis.getSelectedId() == 1); };
-    buffer.setTextWhenNothingSelected("Buffer");
+    buffer.setTextWhenNothingSelected(ru("Буфер"));
     buffer.onChange = [this]
     {
         pendingBuffer = buffer.getSelectedId();
@@ -156,9 +227,9 @@ void Workspace::configureWidgets()
             engine.stopPreview();
         }
     };
-    bitDepth.addItem("16-bit PCM", 16);
-    bitDepth.addItem("24-bit PCM", 24);
-    bitDepth.addItem("32-bit float", 32);
+    bitDepth.addItem(ru("16 бит PCM"), 16);
+    bitDepth.addItem(ru("24 бит PCM"), 24);
+    bitDepth.addItem(ru("32 бит float"), 32);
     bitDepth.setSelectedId(24, juce::dontSendNotification);
     fade.setToggleState(true, juce::dontSendNotification);
     library.setModel(this);
@@ -168,6 +239,7 @@ void Workspace::configureWidgets()
     live.onClick = [this] { goLive(); };
     open.onClick = [this] { openFile(); };
     device.onClick = [this] { openDeviceSettings(); };
+    guide.onClick = [this] { openGuide(); };
     monitor.onClick = [this] { toggleMonitor(); };
     record.onClick = [this] { toggleRecord(); };
     exportSource.onClick = [this] { exportAudio(false); };
@@ -217,7 +289,7 @@ void Workspace::configureWidgets()
             return;
         if (eq.count >= maxZones)
         {
-            report("All eight frequency zones are in use");
+            report(ru("Можно использовать до восьми зон"));
             return;
         }
         activeZone = eq.count++;
@@ -238,17 +310,18 @@ void Workspace::configureWidgets()
     };
 
     const auto tooltipKeys = std::initializer_list<std::pair<juce::TextButton*, const char*>>{
-        {&monitor, "M"}, {&record, "R"}, {&audition, "Space"}, {&open, "Ctrl/Cmd+O"},
-        {&exportSource, "Ctrl/Cmd+E"}, {&live, "L"}, {&device, "D"}, {&create, "S"},
+        {&monitor, "M / Ь"}, {&record, "R / К"}, {&audition, "Пробел"}, {&open, "Ctrl/Cmd+O / Щ"},
+        {&exportSource, "Ctrl/Cmd+E / У"}, {&live, "L / Д"}, {&create, "S / Ы"}, {&guide, "F1"},
         {&regions, "1"}, {&bands, "2"}, {&draw, "3"}, {&removeZone, "Delete"},
-        {&playSample, "P"}, {&exportSample, "Ctrl/Cmd+Shift+E"}, {&clearCurve, "Shift+C"}};
+        {&playSample, "P / З"}, {&exportSample, "Ctrl/Cmd+Shift+E / У"}, {&clearCurve, "Shift+C / С"}};
     for (const auto& [button, key] : tooltipKeys)
-        button->setTooltip(key);
+        button->setTooltip(ru(key));
+    device.setTooltip(ru("Выбор аудиодрайвера, микрофона и наушников (D / В)"));
 
     chooseTool(Plots::Tool::region);
     updateZone();
     updateAudioStatus();
-    report("Select time by dragging across the waveform or spectrogram");
+    report(ru("Выделите время на волновой форме или спектрограмме. Справка — F1."));
 }
 
 void Workspace::paint(juce::Graphics& g)
@@ -282,25 +355,27 @@ void Workspace::resized()
 {
     auto root = getLocalBounds();
     auto header = root.removeFromTop(67).reduced(18, 18);
-    header.removeFromLeft(135);
-    placeRow(header, {{&open, 65}, {&record, 82}, {&monitor, 83}, {&audition, 70}, {&exportSource, 68}});
+    header.removeFromLeft(112);
+    placeRow(header, {{&open, 73}, {&record, 88}, {&monitor, 109}, {&audition, 76}, {&exportSource, 72}});
     device.setBounds(header.removeFromRight(112));
     header.removeFromRight(8);
     buffer.setBounds(header.removeFromRight(94));
     header.removeFromRight(8);
-    deviceLabel.setBounds(header.withTrimmedLeft(402));
+    deviceLabel.setBounds(header.withTrimmedLeft(454));
 
     auto status = root.removeFromBottom(28).reduced(17, 0);
     statusLabel.setBounds(status);
     root.reduce(17, 10);
     auto top = root.removeFromTop(34);
-    placeRow(top, {{&sourceLabel, std::max(155, top.getWidth() - 610)}});
-    placeRow(top.withTrimmedLeft(std::max(155, top.getWidth() - 610)),
-             {{&live, 74}, {&regions, 95}, {&bands, 113}, {&draw, 79}});
-    axis.setBounds(top.removeFromRight(109));
+    guide.setBounds(top.removeFromRight(82));
+    top.removeFromRight(7);
+    axis.setBounds(top.removeFromRight(114));
+    top.removeFromRight(7);
+    const auto sourceWidth = std::max(155, top.getWidth() - 421);
+    placeRow(top, {{&sourceLabel, sourceWidth}, {&live, 78}, {&regions, 116}, {&bands, 99}, {&draw, 93}});
     root.removeFromTop(9);
 
-    sidebar = root.removeFromRight(267);
+    sidebar = root.removeFromRight(298);
     root.removeFromRight(9);
     plots.setBounds(root);
 
@@ -311,11 +386,11 @@ void Workspace::resized()
     side.removeFromTop(5);
     gain.setBounds(side.removeFromTop(31));
     cut.setBounds(side.removeFromTop(26));
-    placeRow(side.removeFromTop(29), {{&removeZone, 113}, {&clearCurve, 121}});
+    placeRow(side.removeFromTop(29), {{&removeZone, 130}, {&clearCurve, 135}});
     side.removeFromTop(16);
 
     sampleHeading.setBounds(side.removeFromTop(26));
-    placeRow(side.removeFromTop(26), {{&normalize, 112}, {&trim, 120}});
+    placeRow(side.removeFromTop(26), {{&normalize, 130}, {&trim, 135}});
     fade.setBounds(side.removeFromTop(25));
     side.removeFromTop(5);
     create.setBounds(side.removeFromTop(31));
@@ -336,10 +411,11 @@ void Workspace::resized()
 bool Workspace::keyPressed(const juce::KeyPress& key)
 {
     const auto modifiers = key.getModifiers();
-    const auto typed = juce::CharacterFunctions::toLowerCase(key.getTextCharacter());
+    if (key == juce::KeyPress::F1Key) { openGuide(); return true; }
+    const auto typed = shortcutKey(key.getTextCharacter());
     if (modifiers.isCommandDown())
     {
-        const auto code = juce::CharacterFunctions::toLowerCase(static_cast<juce::juce_wchar>(key.getKeyCode()));
+        const auto code = shortcutKey(static_cast<juce::juce_wchar>(key.getKeyCode()));
         if (typed == 'o' || code == 'o') { openFile(); return true; }
         if (typed == 'e' || code == 'e') { exportAudio(modifiers.isShiftDown()); return true; }
         return false;
@@ -416,7 +492,7 @@ void Workspace::updateAudioStatus()
     auto* active = engine.devices().getCurrentAudioDevice();
     if (active == nullptr || currentRate == 0)
     {
-        deviceLabel.setText("No audio device", juce::dontSendNotification);
+        deviceLabel.setText(ru("Аудиоустройство недоступно"), juce::dontSendNotification);
         return;
     }
 
@@ -424,14 +500,14 @@ void Workspace::updateAudioStatus()
     const auto outgoing = active->getOutputLatencyInSamples();
     const auto bothKnown = engine.inputChannels() > 0 && incoming > 0 && outgoing > 0;
     const auto ms = 1000.0 * (incoming + outgoing) / currentRate;
-    auto label = active->getTypeName() + "  /  " + juce::String(currentRate / 1000.0, currentRate % 1000 == 0 ? 0 : 1) + " kHz";
+    auto label = active->getTypeName() + "  /  " + juce::String(currentRate / 1000.0, currentRate % 1000 == 0 ? 0 : 1) + ru(" кГц");
     const auto periodsMs = 2000.0 * active->getCurrentBufferSizeSamples() / currentRate;
-    label += bothKnown ? "  /  ~" + juce::String(ms, 1) + " ms"
-                       : "  /  2 periods " + juce::String(periodsMs, 1) + " ms";
+    label += bothKnown ? "  /  ~" + juce::String(ms, 1) + ru(" мс")
+                       : ru("  /  2 пер. ") + juce::String(periodsMs, 1) + ru(" мс");
     if (const auto xruns = active->getXRunCount(); xruns >= 0)
-        label += "  /  " + juce::String(xruns) + " xruns";
+        label += "  /  " + juce::String(xruns) + ru(" срывов");
     if (engine.droppedFrames() > 0)
-        label += "  /  " + juce::String(engine.droppedFrames()) + " lost";
+        label += "  /  " + juce::String(engine.droppedFrames()) + ru(" потерь");
     deviceLabel.setText(label, juce::dontSendNotification);
 }
 
@@ -439,13 +515,16 @@ void Workspace::updateControls()
 {
     const auto recording = engine.isRecording();
     const auto playing = engine.isPlaying();
-    monitor.setToggleState(monitoring, juce::dontSendNotification);
-    monitor.setEnabled(engine.inputChannels() > 0 && engine.outputChannels() > 0);
-    record.setButtonText(recording ? "Stop rec" : "Record");
+    const auto canMonitor = engine.inputChannels() > 0 && engine.outputChannels() > 0;
+    if (canMonitor)
+        monitor.setEnabled(true);
+    monitor.setToggleState(monitoring && canMonitor, juce::dontSendNotification);
+    monitor.setEnabled(canMonitor);
+    record.setButtonText(recording ? ru("Стоп записи") : ru("Запись"));
     record.setColour(juce::TextButton::textColourOffId, recording ? red : ink);
     record.setEnabled(recording || engine.inputChannels() > 0);
-    audition.setButtonText(playing && !libraryPreview ? "Stop" : "Play");
-    playSample.setButtonText(playing && libraryPreview ? "Stop sample" : "Play sample");
+    audition.setButtonText(playing && !libraryPreview ? ru("Стоп") : ru("Слушать"));
+    playSample.setButtonText(playing && libraryPreview ? ru("Стоп семпла") : ru("Слушать семпл"));
 
     const auto material = source != nullptr || engine.inputChannels() > 0 || frozen;
     const auto hasSelection = library.getSelectedRow() >= 0;
@@ -470,7 +549,7 @@ void Workspace::updateBufferOptions()
         sizes.sort();
         for (const auto size : sizes)
             if (size > 0)
-                buffer.addItem(juce::String(size) + " smp", size);
+                buffer.addItem(juce::String(size) + ru(" сэмпл."), size);
         buffer.setSelectedId(current, juce::dontSendNotification);
         buffer.setEnabled(sizes.size() > 1);
     }
@@ -497,7 +576,7 @@ void Workspace::applyBuffer(int size)
         else if (auto* active = devices.getCurrentAudioDevice())
         {
             const auto actual = active->getCurrentBufferSizeSamples();
-            report("Audio buffer  " + juce::String(actual) + " samples");
+            report(ru("Размер буфера  ") + juce::String(actual) + ru(" сэмпл."));
         }
     }
     eqDirty = !engine.setEq(eq);
@@ -513,27 +592,58 @@ void Workspace::openDeviceSettings()
     }
     if (!settingsWindow)
     {
-        auto settings = std::make_unique<juce::AudioDeviceSelectorComponent>(
-            engine.devices(), 0, channelCount, 0, channelCount, true, true, true, false);
-        settings->setSize(495, 415);
-        settingsWindow = std::make_unique<SettingsWindow>();
+        settingsWindow = std::make_unique<PanelWindow>(ru("Аудиоустройства"));
         settingsWindow->setLookAndFeel(&theme);
-        settingsWindow->setUsingNativeTitleBar(true);
-        settingsWindow->setResizable(true, true);
-        settingsWindow->setContentOwned(settings.release(), true);
+        settingsWindow->setContentOwned(new AudioSettingsPanel(engine), true);
     }
     settingsWindow->centreAroundComponent(this, settingsWindow->getWidth(), settingsWindow->getHeight());
     settingsWindow->setVisible(true);
     settingsWindow->enterModalState(true);
 }
 
+void Workspace::openGuide()
+{
+    if (juce::DialogWindow::getCurrentlyModalComponent() != nullptr)
+        return;
+
+    if (!guideWindow)
+    {
+        auto text = std::make_unique<juce::TextEditor>();
+        text->setMultiLine(true, true);
+        text->setReadOnly(true);
+        text->setScrollbarsShown(true);
+        text->setCaretVisible(false);
+        text->setFont(font(15.0f));
+        text->setColour(juce::TextEditor::backgroundColourId, plot);
+        text->setColour(juce::TextEditor::textColourId, ink);
+        text->setIndents(18, 16);
+        text->setText(juce::String::fromUTF8(SoundManual::MANUAL_txt, SoundManual::MANUAL_txtSize), false);
+        text->setCaretPosition(0);
+        text->setSize(680, 555);
+
+        guideWindow = std::make_unique<PanelWindow>(ru("Справка — Sound"));
+        guideWindow->setLookAndFeel(&theme);
+        guideWindow->setResizable(true, true);
+        guideWindow->setResizeLimits(470, 340, 1400, 1100);
+        guideWindow->setContentOwned(text.release(), true);
+    }
+    guideWindow->centreAroundComponent(this, guideWindow->getWidth(), guideWindow->getHeight());
+    guideWindow->setVisible(true);
+    guideWindow->enterModalState(true);
+}
+
 void Workspace::toggleMonitor()
 {
     if (engine.inputChannels() == 0 || engine.outputChannels() == 0)
+    {
+        report(ru("Выберите вход и выход в настройках аудиоустройств."));
         return;
+    }
     monitoring = !monitoring;
     if (pendingBuffer == 0)
         engine.setMonitoring(monitoring);
+    report(monitoring ? ru("Мониторинг включён. Громкость настраивается в «Вход / выход».")
+                      : ru("Мониторинг выключен."));
     updateControls();
 }
 
@@ -546,15 +656,15 @@ void Workspace::toggleRecord()
     }
     if (engine.inputChannels() == 0)
         return;
-    const auto filename = "Recording " + juce::Time::getCurrentTime().formatted("%Y-%m-%d %H%M%S") + ".wav";
-    chooseFile(true, "Record processed input to WAV",
+    const auto filename = ru("Запись ") + juce::Time::getCurrentTime().formatted("%Y-%m-%d %H%M%S") + ".wav";
+    chooseFile(true, ru("Запись обработанного входа в WAV"),
                juce::File::getSpecialLocation(juce::File::userMusicDirectory).getChildFile(filename), "*.wav",
                [this](const juce::File& selected)
                {
                    if (engine.startRecording(selected, bitDepth.getSelectedId()))
-                       report("Recording processed input to " + selected.getFileName());
+                       report(ru("Запись обработанного входа в ") + selected.getFileName());
                    else
-                       report("Could not start recording");
+                       report(ru("Не удалось начать запись"));
                });
 }
 
@@ -614,11 +724,11 @@ void Workspace::openFile()
 {
     if (busy)
         return;
-    chooseFile(false, "Open mono or stereo audio", {}, "*.wav;*.aif;*.aiff;*.flac;*.ogg",
+    chooseFile(false, ru("Открыть аудиофайл (моно или стерео)"), {}, "*.wav;*.aif;*.aiff;*.flac;*.ogg",
        [this](const juce::File& file)
        {
            engine.stopPreview();
-           report("Opening " + file.getFileName());
+           report(ru("Открывается ") + file.getFileName());
            runJob([this, file, settings = eq, version = ++timelineVersion]() -> Task
            {
                auto clip = readClip(file);
@@ -629,7 +739,7 @@ void Workspace::openFile()
                        return;
                    if (!clip)
                    {
-                       report("Could not open file  /  Use a supported mono or stereo format");
+                       report(ru("Не удалось открыть файл. Выберите WAV, AIFF, FLAC или Ogg Vorbis (моно или стерео)."));
                        return;
                    }
                    source = std::move(clip);
@@ -637,7 +747,7 @@ void Workspace::openFile()
                    sourceLabel.setText(source->name, juce::dontSendNotification);
                    plots.clearSelection();
                    plots.setTimeline(std::move(timeline));
-                   report("File ready  /  Drag a time range to make a sample");
+                   report(ru("Файл загружен. Выделите участок, чтобы создать семпл."));
                };
            });
        });
@@ -651,11 +761,11 @@ void Workspace::goLive()
     source.reset();
     frozen = false;
     plots.clearSelection();
-    sourceLabel.setText("Live input", juce::dontSendNotification);
+    sourceLabel.setText(ru("Живой вход"), juce::dontSendNotification);
     lastLiveFrame = -1;
     if (auto timeline = engine.liveTimeline(lastLiveFrame))
         plots.setTimeline(std::move(*timeline));
-    report("Live input  /  Rolling 12-second capture");
+    report(ru("Живой вход. Всегда доступны последние 12 секунд."));
 }
 
 bool Workspace::freezeCapture()
@@ -665,15 +775,15 @@ bool Workspace::freezeCapture()
     auto capture = engine.freeze();
     if (!capture.clip)
     {
-        report("Waiting for audio input");
+        report(ru("Ожидание сигнала на входе"));
         return false;
     }
     ++timelineVersion;
     source = std::move(capture.clip);
     frozen = true;
     plots.setTimeline(std::move(capture.timeline));
-    sourceLabel.setText("Capture snapshot", juce::dontSendNotification);
-    report("Capture snapshot  /  S creates a sample");
+    sourceLabel.setText(ru("Снимок входа"), juce::dontSendNotification);
+    report(ru("Снимок входа. S / Ы создаёт семпл."));
     return true;
 }
 
@@ -686,21 +796,21 @@ void Workspace::createSample()
     const auto first = static_cast<int>(std::floor(left * frames));
     const auto end = static_cast<int>(std::ceil(right * frames));
     const SampleOptions options{trim.getToggleState(), normalize.getToggleState(), fade.getToggleState()};
-    report("Creating sample");
+    report(ru("Создание семпла"));
     runJob([this, clip = source, first, end, settings = eq, options, folder = libraryPath]() -> Task
     {
         auto result = makeSample(*clip, first, end, settings, options);
-        const auto file = folder.getNonexistentChildFile(juce::File::createLegalFileName(clip->name) + " - Sample", ".wav");
+        const auto file = folder.getNonexistentChildFile(juce::File::createLegalFileName(clip->name) + ru(" — Семпл"), ".wav");
         const auto saved = result && folder.createDirectory().wasOk() && saveClip(*result, file, 32);
         return [this, hasResult = result != nullptr, file, saved]
         {
             if (saved)
             {
                 refreshLibrary(file);
-                report("Added to library  /  " + file.getFileNameWithoutExtension());
+                report(ru("Добавлено в библиотеку  /  ") + file.getFileNameWithoutExtension());
             }
             else
-                report(hasResult ? "Could not save sample" : "The selected region is empty after trimming");
+                report(hasResult ? ru("Не удалось сохранить семпл") : ru("После обрезки тишины выделение пустое"));
         };
     });
 }
@@ -731,7 +841,7 @@ void Workspace::previewSource()
             playStart = left;
             playEnd = right;
             if (!rendered || !engine.play(std::make_unique<Clip>(std::move(*rendered))))
-                report("Could not play region  /  Check the output device");
+                report(ru("Не удалось прослушать выделение. Проверьте устройство вывода."));
         };
     });
 }
@@ -756,7 +866,7 @@ void Workspace::previewLibrary()
                 return;
             libraryPreview = true;
             if (!rendered || !engine.play(std::make_unique<Clip>(std::move(*rendered))))
-                report("Could not play sample  /  Check the output device");
+                report(ru("Не удалось прослушать семпл. Проверьте устройство вывода."));
         };
     });
 }
@@ -778,15 +888,15 @@ void Workspace::exportAudio(bool fromLibrary)
         return;
     }
 
-    const auto stem = fromLibrary ? file.getFileNameWithoutExtension() : source->name + " - Processed";
+    const auto stem = fromLibrary ? file.getFileNameWithoutExtension() : source->name + ru(" — Обработка");
     auto folder = juce::File::getSpecialLocation(juce::File::userMusicDirectory);
     if (!folder.isDirectory())
         folder = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
     const auto [left, right] = plots.range();
-    chooseFile(true, "Export WAV", folder.getChildFile(juce::File::createLegalFileName(stem) + ".wav"), "*.wav",
+    chooseFile(true, ru("Экспорт WAV"), folder.getChildFile(juce::File::createLegalFileName(stem) + ".wav"), "*.wav",
        [this, file, clip = fromLibrary ? ClipPtr{} : source, left, right, settings = eq](const juce::File& target)
        {
-           report("Exporting " + target.getFileName());
+           report(ru("Экспорт в ") + target.getFileName());
            runJob([this, file, clip, target, left, right, settings, bits = bitDepth.getSelectedId()]() -> Task
            {
                auto result = clip ? makeSample(*clip,
@@ -795,7 +905,7 @@ void Workspace::exportAudio(bool fromLibrary)
                const auto ok = result && saveClip(*result, target, bits);
                return [this, ok, target]
                {
-                   report(ok ? "Exported  " + target.getFileName() : "Could not export WAV");
+                   report(ok ? ru("Экспортировано  ") + target.getFileName() : ru("Не удалось экспортировать WAV"));
                };
            });
        });
@@ -805,7 +915,7 @@ void Workspace::chooseFile(bool save, juce::String title, juce::File start, juce
 {
     if (chooser != nullptr)
         return;
-    chooser = std::make_unique<juce::FileChooser>(title, start, wildcard, true, false, this);
+    chooser = std::make_unique<juce::FileChooser>(title, start, wildcard, false, false, this);
     const auto mode = juce::FileBrowserComponent::canSelectFiles
                    | (save ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
                            : juce::FileBrowserComponent::openMode);
@@ -823,7 +933,7 @@ void Workspace::chooseFile(bool save, juce::String title, juce::File start, juce
                 const auto target = save ? result.withFileExtension("wav") : result;
                 if (save && target != result && target.exists())
                 {
-                    safe->report("That WAV already exists  /  Select it explicitly to overwrite");
+                    safe->report(ru("Этот WAV уже существует. Выберите его явно, чтобы заменить."));
                     return;
                 }
                 action(target);
@@ -846,7 +956,7 @@ void Workspace::runJob(Job job)
         }
         catch (const std::exception&)
         {
-            complete = [safe] { if (safe != nullptr) safe->report("Audio operation failed"); };
+            complete = [safe] { if (safe != nullptr) safe->report(ru("Не удалось обработать аудио")); };
         }
         juce::MessageManager::callAsync([safe, complete = std::move(complete)]
         {

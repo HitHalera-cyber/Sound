@@ -33,10 +33,18 @@ class SoundApplication final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "Sound"; }
-    const juce::String getApplicationVersion() override { return "0.1.0"; }
+    const juce::String getApplicationVersion() override { return SOUND_VERSION; }
     bool moreThanOneInstanceAllowed() override { return false; }
-    void initialise(const juce::String&) override { window = std::make_unique<Window>(); }
-    void shutdown() override { window.reset(); }
+    void initialise(const juce::String&) override
+    {
+        installRussianTranslations();
+        window = std::make_unique<Window>();
+    }
+    void shutdown() override
+    {
+        window.reset();
+        juce::LocalisedStrings::setCurrentMappings(nullptr);
+    }
     void systemRequestedQuit() override { quit(); }
 
 private:

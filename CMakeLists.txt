@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Sound VERSION 0.1.0 LANGUAGES C CXX)
+project(Sound VERSION 0.2.0 LANGUAGES C CXX)
 
 include(CTest)
 option(SOUND_ENABLE_JACK "Build JACK support on Linux (requires JACK headers)" ON)
@@ -17,11 +17,12 @@ endif()
 juce_add_gui_app(Sound PRODUCT_NAME "Sound"
     COMPANY_NAME "Sound" BUNDLE_ID "app.sound.workspace"
     MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "Sound needs access to the selected audio input for monitoring and recording.")
+    MICROPHONE_PERMISSION_TEXT "Sound использует микрофон для мониторинга и записи.")
 target_sources(Sound PRIVATE src/Main.cpp src/Workspace.cpp src/Plots.cpp src/AudioEngine.cpp src/Timeline.cpp src/Clips.cpp)
 target_compile_features(Sound PRIVATE cxx_std_20)
-target_compile_definitions(Sound PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
-target_link_libraries(Sound PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+juce_add_binary_data(SoundManual HEADER_NAME SoundManual.h NAMESPACE SoundManual SOURCES MANUAL.txt)
+target_compile_definitions(Sound PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 SOUND_VERSION="${PROJECT_VERSION}")
+target_link_libraries(Sound PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags SoundManual)
 if(WIN32)
     target_compile_definitions(Sound PRIVATE JUCE_ASIO=1)
     if(MSVC)

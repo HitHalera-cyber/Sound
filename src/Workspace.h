@@ -2,6 +2,7 @@
 
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "AudioEngine.h"
+#include "Russian.h"
 #include <functional>
 
 namespace sound
@@ -76,6 +77,7 @@ private:
     void updateControls();
     void updateBufferOptions();
     void openDeviceSettings();
+    void openGuide();
     void applyBuffer(int size);
     void toggleMonitor();
     void toggleRecord();
@@ -118,15 +120,15 @@ private:
     juce::File libraryPath;
     juce::Array<juce::File> libraryFiles;
     std::unique_ptr<juce::FileChooser> chooser;
-    std::unique_ptr<juce::DialogWindow> settingsWindow;
+    std::unique_ptr<juce::DialogWindow> settingsWindow, guideWindow;
     juce::TooltipWindow tooltips{this, 600};
 
-    juce::TextButton live{"Go live"}, open{"Open"}, device{"Audio settings"};
-    juce::TextButton monitor{"Monitor"}, record{"Record"}, audition{"Play"}, exportSource{"Export"};
-    juce::TextButton regions{"Select time"}, bands{"Frequency zone"}, draw{"Draw EQ"};
-    juce::TextButton removeZone{"Delete zone"}, clearCurve{"Clear curve"}, create{"Create sample"};
-    juce::TextButton playSample{"Play sample"}, exportSample{"Export WAV"};
-    juce::ToggleButton cut{"Cut  /  -inf"}, normalize{"Normalize"}, trim{"Trim silence"}, fade{"5 ms fades"};
+    juce::TextButton live{ru("К входу")}, open{ru("Открыть")}, device{ru("Вход / выход")}, guide{ru("Справка")};
+    juce::TextButton monitor{ru("Слышать себя")}, record{ru("Запись")}, audition{ru("Слушать")}, exportSource{ru("Экспорт")};
+    juce::TextButton regions{ru("Выбор времени")}, bands{ru("Зона частот")}, draw{ru("Кривая ЭК")};
+    juce::TextButton removeZone{ru("Удалить зону")}, clearCurve{ru("Сброс кривой")}, create{ru("Создать семпл")};
+    juce::TextButton playSample{ru("Слушать семпл")}, exportSample{ru("Экспорт WAV")};
+    juce::ToggleButton cut{ru("Вырезать полосу")}, normalize{ru("Нормализация")}, trim{ru("Убрать тишину")}, fade{ru("Фейды 5 мс")};
     juce::ComboBox buffer, axis, zoneList, bitDepth;
     juce::Slider gain;
     juce::Label sourceLabel, deviceLabel, statusLabel, eqHeading, sampleHeading, libraryHeading;

@@ -21,8 +21,8 @@ void heading(juce::Graphics& g, juce::String text, juce::Rectangle<int> r)
 
 juce::String frequencyText(double hz)
 {
-    return hz < 1000.0 ? juce::String(juce::roundToInt(hz)) + " Hz"
-                        : juce::String(hz / 1000.0, std::fmod(hz, 1000.0) < 0.1 ? 0 : 1) + " kHz";
+    return hz < 1000.0 ? juce::String(juce::roundToInt(hz)) + ru(" Гц")
+                        : juce::String(hz / 1000.0, std::fmod(hz, 1000.0) < 0.1 ? 0 : 1) + ru(" кГц");
 }
 
 }
@@ -257,8 +257,8 @@ void Plots::paintSelections(juce::Graphics& g) const
 
 void Plots::paint(juce::Graphics& g)
 {
-    for (const auto& [bounds, name] : {std::pair{spectrumPanel, "Spectrum"},
-                                      std::pair{spectrogramPanel, "Spectrogram"}, std::pair{wavePanel, "Waveform"}})
+    for (const auto& [bounds, name] : {std::pair{spectrumPanel, ru("Спектр")},
+                                      std::pair{spectrogramPanel, ru("Спектрограмма")}, std::pair{wavePanel, ru("Волновая форма")}})
     {
         g.setColour(panel);
         g.fillRoundedRectangle(bounds.toFloat(), 9.0f);
@@ -271,7 +271,7 @@ void Plots::paint(juce::Graphics& g)
     g.fillRect(waveArea);
     g.setColour(quietInk);
     g.setFont(font(11.0f));
-    g.drawText("8192 FFT  /  dBFS", spectrumPanel.withHeight(32).withTrimmedRight(16), juce::Justification::centredRight);
+    g.drawText(ru("FFT 8192  /  дБFS"), spectrumPanel.withHeight(32).withTrimmedRight(16), juce::Justification::centredRight);
     if (spectrogramImage.isValid())
     {
         g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
@@ -337,7 +337,7 @@ void Plots::paint(juce::Graphics& g)
         g.setColour(lavender);
         g.strokePath(response, juce::PathStrokeType(1.6f));
         g.setFont(font(10.5f));
-        g.drawText("EQ  +12 / -60 dB", spectrumPanel.withHeight(32).withTrimmedLeft(94), juce::Justification::centredLeft);
+        g.drawText(ru("ЭК  +12 / −60 дБ"), spectrumPanel.withHeight(32).withTrimmedLeft(94), juce::Justification::centredLeft);
     }
 
     g.setColour(quietInk);
@@ -347,7 +347,7 @@ void Plots::paint(juce::Graphics& g)
         for (int tick = 0; tick <= 4; ++tick)
         {
             const auto centre = rect.getX() + rect.getWidth() * tick / 4;
-            g.drawText(juce::String(timeline.seconds * tick / 4.0, 2) + " s", centre - 25, rect.getBottom() + 3,
+            g.drawText(juce::String(timeline.seconds * tick / 4.0, 2) + ru(" с"), centre - 25, rect.getBottom() + 3,
                        50, 16, juce::Justification::centred);
         }
     }

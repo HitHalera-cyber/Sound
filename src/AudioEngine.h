@@ -27,6 +27,11 @@ public:
     int inputChannels() const { return inputs.load(); }
     int outputChannels() const { return outputs.load(); }
     void setMonitoring(bool enabled) { monitoring.store(enabled); }
+    static constexpr float defaultMonitoringDb = -12.0f;
+    void setMonitoringLevel(float decibels)
+    {
+        monitorLevel.store(juce::Decibels::decibelsToGain(decibels, -61.0f), std::memory_order_relaxed);
+    }
     bool monitorIsQuiet() const { return quiet.load(); }
     bool setEq(const Eq& eq);
     unsigned deviceVersion() const { return version.load(); }
@@ -72,6 +77,8 @@ private:
     std::atomic<int> rate{}, inputs{}, outputs{}, progress{};
     std::atomic<bool> monitoring{}, quiet{true}, previewStop{}, recordingActive{};
     std::atomic<unsigned> dropped{}, version{};
+    std::atomic<float> monitorLevel{juce::Decibels::decibelsToGain(defaultMonitoringDb)};
+    static_assert(std::atomic<float>::is_always_lock_free);
     std::atomic<std::int64_t> published{};
     std::atomic<Clip*> preview{};
     static_assert(std::atomic<Clip*>::is_always_lock_free && std::atomic<std::int64_t>::is_always_lock_free);

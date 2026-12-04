@@ -1,4 +1,5 @@
 #include "AudioEngine.h"
+#include "Russian.h"
 #include <chrono>
 
 namespace sound
@@ -97,7 +98,8 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* in, int i
     const auto audition = take != nullptr && take->rate == runningRate;
     const auto takeLength = audition ? take->audio.getNumSamples() : 0;
     const auto stop = previewStop.load(std::memory_order_relaxed);
-    const auto target = monitoring.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+    const auto target = monitoring.load(std::memory_order_relaxed)
+        ? monitorLevel.load(std::memory_order_relaxed) : 0.0f;
     const auto step = 1.0f / static_cast<float>(warmFrames);
     const auto* inLeft = inCount > 0 ? in[0] : nullptr;
     const auto* inRight = inCount > 1 ? in[1] : inLeft;
@@ -202,7 +204,7 @@ void AudioEngine::resetHistory(int newRate, std::int64_t index)
 void AudioEngine::consume(const Frame& frame)
 {
     if (recording.writer && frame.index >= recording.first && frame.rate != recording.rate)
-        finishRecording(true, " / sample rate changed");
+        finishRecording(true, ru(" / частота дискретизации изменилась"));
 
     if (recording.writer && frame.index > expected && expected >= recording.first)
         recording.gap = true;
@@ -267,7 +269,7 @@ CaptureView AudioEngine::freeze()
     {
         auto clip = std::make_shared<Clip>();
         clip->rate = result.timeline.rate;
-        clip->name = "Capture";
+        clip->name = ru("Снимок входа");
         clip->processed = true;
         clip->audio.setSize(channelCount, length);
         const auto start = historyEnd - length;
@@ -327,10 +329,10 @@ void AudioEngine::finishRecording(bool success, juce::String suffix)
     recording.writer.reset();
     if (success)
         success = recording.file->overwriteTargetFileWithTemporary();
-    recordingMessage = success ? "Saved  " + recording.file->getTargetFile().getFileName() + suffix
-                               : "Could not save recording";
+    recordingMessage = success ? ru("Сохранено  ") + recording.file->getTargetFile().getFileName() + suffix
+                               : ru("Не удалось сохранить запись");
     if (success && recording.gap)
-        recordingMessage += " / capture overrun, audio missing";
+        recordingMessage += ru(" / часть кадров потеряна при записи");
     recording = {};
     recordingActive.store(false);
 }

@@ -43,10 +43,17 @@ jobs:
               if (!$app.CloseMainWindow() -or !$app.WaitForExit(3000)) { $app.Kill() }
             }
           }
-      - name: Upload Windows executable
+      - name: Stage portable Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path build/windows-package
+          Copy-Item build/Sound_artefacts/Release/Sound.exe build/windows-package/
+          Copy-Item MANUAL.txt build/windows-package/MANUAL.txt
+      - name: Upload Windows package
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: Sound-Windows-x64
-          path: build/Sound_artefacts/Release/Sound.exe
+          path: build/windows-package/
           if-no-files-found: error
