@@ -237,16 +237,16 @@ void Plots::updateResponse()
 {
     design = processing.design(timeline.rate);
     response.clear();
-        for (int step = 0; step <= 240; ++step)
-        {
-            const auto unit = step / 240.0;
-            const auto db = juce::Decibels::gainToDecibels(design.response(frequency(unit), timeline.rate), -60.0);
-            const auto positionY = static_cast<float>(std::clamp((12.0 - db) / 72.0, 0.0, 1.0));
-            const juce::Point<float> pt{spectrumArea.getX() + static_cast<float>(unit) * spectrumArea.getWidth(),
-                                       spectrumArea.getY() + positionY * spectrumArea.getHeight()};
-            if (step == 0) response.startNewSubPath(pt);
-            else response.lineTo(pt);
-        }
+    for (int step = 0; step <= 240; ++step)
+    {
+        const auto unit = step / 240.0;
+        const auto db = juce::Decibels::gainToDecibels(design.response(frequency(unit), timeline.rate), -60.0);
+        const auto positionY = static_cast<float>(std::clamp((12.0 - db) / 72.0, 0.0, 1.0));
+        const juce::Point<float> pt{spectrumArea.getX() + static_cast<float>(unit) * spectrumArea.getWidth(),
+                                   spectrumArea.getY() + positionY * spectrumArea.getHeight()};
+        if (step == 0) response.startNewSubPath(pt);
+        else response.lineTo(pt);
+    }
 }
 
 void Plots::paintFrequencyGrid(juce::Graphics& g) const
@@ -363,11 +363,11 @@ void Plots::paint(juce::Graphics& g)
     if (spectrogramImage.isValid())
     {
         g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
-        juce::Graphics::ScopedSaveState clip(g);
-        g.reduceClipRegion(spectrogramArea);
-        const auto width = static_cast<float>(spectrogramArea.getWidth() / (viewEnd - viewStart));
-        g.drawImage(spectrogramImage, {spectrogramArea.getX() - static_cast<float>(viewStart) * width,
-                    static_cast<float>(spectrogramArea.getY()), width, static_cast<float>(spectrogramArea.getHeight())});
+        const auto count = spectrogramImage.getWidth();
+        const auto start = std::min(count - 1, static_cast<int>(viewStart * count));
+        const auto end = std::clamp(static_cast<int>(std::ceil(viewEnd * count)), start + 1, count);
+        g.drawImage(spectrogramImage, spectrogramArea.getX(), spectrogramArea.getY(), spectrogramArea.getWidth(),
+                    spectrogramArea.getHeight(), start, 0, end - start, spectrogramImage.getHeight());
     }
     paintFrequencyGrid(g);
 
@@ -407,7 +407,9 @@ void Plots::paint(juce::Graphics& g)
         for (int x = 0; x < waveArea.getWidth(); ++x)
         {
             const auto t = std::lerp(viewStart, viewEnd, static_cast<double>(x) / waveArea.getWidth());
-            auto column = timeline.columns[static_cast<std::size_t>(std::min(count - 1, static_cast<int>(t * count)))];
+            const auto& column = timeline.columns[static_cast<std::size_t>(std::min(count - 1, static_cast<int>(t * count)))];
+            auto low = column.low;
+            auto high = column.high;
             if (waveformSource && viewEnd - viewStart < 1.0)
             {
                 const auto frames = waveformSource->audio.getNumSamples();
@@ -415,16 +417,16 @@ void Plots::paint(juce::Graphics& g)
                 const auto end = std::min(frames, start + std::max(1, static_cast<int>(frames * (viewEnd - viewStart) / waveArea.getWidth())));
                 const auto* left = waveformSource->audio.getReadPointer(0);
                 const auto* right = waveformSource->audio.getReadPointer(waveformSource->audio.getNumChannels() - 1);
-                column.low = column.high = (left[start] + right[start]) * 0.5f;
+                low = high = (left[start] + right[start]) * 0.5f;
                 for (int frame = start; frame < end; frame += std::max(1, (end - start) / 64))
                 {
-                    column.low = std::min({column.low, left[frame], right[frame]});
-                    column.high = std::max({column.high, left[frame], right[frame]});
+                    low = std::min({low, left[frame], right[frame]});
+                    high = std::max({high, left[frame], right[frame]});
                 }
             }
-            const auto y = middle - std::min(1.0f, column.high) * amplitude;
+            const auto y = middle - std::clamp(high, -1.0f, 1.0f) * amplitude;
             g.drawVerticalLine(waveArea.getX() + x, y,
-                                std::max(y + 1.0f, middle - std::max(-1.0f, column.low) * amplitude));
+                                std::max(y + 1.0f, middle - std::clamp(low, -1.0f, 1.0f) * amplitude));
         }
     }
 
