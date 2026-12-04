@@ -65,7 +65,7 @@ Timeline buildTimeline(const Clip& clip, const Processing& processing)
     view.columns.resize(static_cast<std::size_t>(count));
     Spectrum spectrum;
     juce::ScopedNoDenormals noDenormals;
-    OfflineProcessor processor(clip.processed ? Processing{} : processing, clip.rate);
+    OfflineProcessor processor(clip.processed ? Processing{} : processing, clip.rate, frames);
     const auto* left = clip.audio.getReadPointer(0);
     const auto* right = clip.audio.getReadPointer(clip.audio.getNumChannels() - 1);
     auto first = 0;

@@ -32,13 +32,14 @@ inline constexpr std::array effectControls{
 class EffectsPanel final : public juce::Component
 {
 public:
-    EffectsPanel();
+    explicit EffectsPanel(bool withHighPass = true);
     void set(const Effects& value);
     void resized() override;
     std::function<void(const Effects&)> onChange;
 
 private:
     Effects current;
+    bool highPassVisible;
     std::array<juce::Label, effectControls.size()> labels;
     std::array<juce::Slider, effectControls.size()> sliders;
     juce::Label voice, tone;

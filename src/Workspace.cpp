@@ -262,6 +262,10 @@ Workspace::~Workspace()
 {
     stopTimer();
     pointEditor.reset();
+    automationWindow.reset();
+    textureWindow.reset();
+    parallelWindow.reset();
+    dynamicsWindow.reset();
     noiseWindow.reset();
     pitchWindow.reset();
     effectsWindow.reset();
@@ -311,7 +315,7 @@ void Workspace::configureWidgets()
         &cut, &normalize, &trim, &fade, &buffer, &axis, &zoneList, &bitDepth, &gain,
         &sourceLabel, &deviceLabel, &statusLabel, &eqHeading, &sampleHeading, &libraryHeading, &library, &plots,
         &pointTool, &allZones, &effectsButton, &presetButton, &dryButton, &slotA, &slotB, &pitchButton,
-        &zoomButton, &batchButton, &loop, &snap, &liveSpectrum, &noiseButton, &recordPause, &workStatus, &recordStatus})
+        &zoomButton, &batchButton, &loop, &snap, &liveSpectrum, &noiseButton, &recordPause, &workStatus, &recordStatus, &advanced})
         addAndMakeVisible(component);
 
     for (auto* label : {&workStatus, &recordStatus})
@@ -327,6 +331,9 @@ void Workspace::configureWidgets()
         resized();
         repaint();
     };
+    advanced.onClick = [this] { advancedMenu(); };
+    advanced.setTooltip(ru("Кисть, динамический ЭК, автоматизация, гранулы и параллельный микс"));
+    plots.setWantsKeyboardFocus(true);
     noiseButton.onClick = [this] { noiseDialog(); };
     noiseButton.setTooltip(ru("Спектральное шумоподавление для файла или снимка. Живой вход продолжает работать."));
     recordPause.setVisible(false);
@@ -472,7 +479,7 @@ void Workspace::configureWidgets()
     playSample.onClick = [this] { previewLibrary(); };
     exportSample.onClick = [this] { exportAudio(true); };
 
-    plots.beginRegion = [this] { return freezeCapture(); };
+    plots.beginRegion = [this] { return (!plots.brushing() || !busy) && freezeCapture(); };
     plots.addZone = [this](double low, double high, bool add)
     {
         auto& eq = processing.eq;
@@ -608,7 +615,7 @@ void Workspace::resized()
     root.removeFromTop(6);
     auto processingBar = root.removeFromTop(30);
     placeRow(processingBar, {{&effectsButton, 92}, {&presetButton, 84}, {&slotA, 34}, {&slotB, 34},
-                            {&dryButton, 94}, {&noiseButton, 112}, {&pitchButton, 137}, {&zoomButton, 90}, {&loop, 73}});
+                            {&dryButton, 94}, {&noiseButton, 112}, {&pitchButton, 137}, {&zoomButton, 79}, {&loop, 67}, {&advanced, 151}});
     root.removeFromTop(6);
 
     auto badges = root.removeFromTop(31);
@@ -672,11 +679,17 @@ bool Workspace::keyPressed(const juce::KeyPress& key)
         return false;
     }
 
+    if (key == juce::KeyPress::returnKey && plots.brushing() && !plots.brushMarks().empty())
+    {
+        applyBrush();
+        return true;
+    }
     if (key == juce::KeyPress::spaceKey) { previewSource(); return true; }
     if (key == juce::KeyPress::escapeKey)
     {
         replayAfterEdit = false;
         engine.stopPreview();
+        if (plots.brushing()) plots.clearBrush();
         plots.clearSelection();
         return true;
     }
@@ -697,6 +710,7 @@ bool Workspace::keyPressed(const juce::KeyPress& key)
         case '2': chooseTool(Plots::Tool::band); return true;
         case '3': chooseTool(Plots::Tool::draw); return true;
         case '4': chooseTool(Plots::Tool::point); return true;
+        case '5': chooseTool(Plots::Tool::brush); return true;
         case 'c': if (modifiers.isShiftDown()) { clearCurve.onClick(); return true; } break;
         default: break;
     }
@@ -972,6 +986,185 @@ void Workspace::openEffects()
     effectsWindow->toFront(true);
 }
 
+void Workspace::advancedMenu()
+{
+    juce::PopupMenu menu;
+    menu.addItem(1, ru("Спектральная кисть (5)"), !busy);
+    menu.addItem(2, ru("Применить кисть (Enter)"), !busy && !plots.brushMarks().empty());
+    menu.addItem(3, ru("Очистить мазки"), !plots.brushMarks().empty());
+    menu.addSeparator();
+    menu.addItem(4, ru("Динамический ЭК и параллельный микс"));
+    menu.addItem(5, ru("Автоматизация по времени"), !busy);
+    menu.addItem(6, ru("Гранулы и спектральная заморозка"), !busy);
+    menu.addItem(7, ru("Отменить последнее редактирование"), !busy && beforeAdvanced != nullptr);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&advanced),
+        [safe = juce::Component::SafePointer<Workspace>(this)](int id)
+    {
+        if (safe == nullptr) return;
+        switch (id)
+        {
+            case 1: safe->chooseTool(Plots::Tool::brush); break;
+            case 2: safe->applyBrush(); break;
+            case 3: safe->plots.clearBrush(); break;
+            case 4: safe->openDynamics(); break;
+            case 5: safe->openAutomation(); break;
+            case 6: safe->openTexture(); break;
+            case 7:
+                safe->renderEdit(SourceEdit::undo, ru("Восстановление…"), ru("Отменено последнее редактирование"),
+                    [original = safe->beforeAdvanced](const Clip&) { return original; });
+                break;
+            default: break;
+        }
+    });
+}
+
+void Workspace::openDynamics()
+{
+    if (!dynamicsWindow)
+    {
+        dynamicsWindow = std::make_unique<PanelWindow>(ru("Динамический ЭК и микс"));
+        dynamicsWindow->setLookAndFeel(&theme);
+        auto panel = std::make_unique<DynamicsPanel>();
+        panel->onChange = [this](DynamicBand band, MixLevels mix)
+        {
+            processing.dynamic = band;
+            processing.mix = mix;
+            syncProcessing();
+        };
+        panel->onParallel = [this] { openParallelEffects(); };
+        dynamicsWindow->setContentOwned(panel.release(), true);
+        dynamicsWindow->centreAroundComponent(this, dynamicsWindow->getWidth(), dynamicsWindow->getHeight());
+    }
+    static_cast<DynamicsPanel*>(dynamicsWindow->getContentComponent())->set(processing.dynamic, processing.mix);
+    dynamicsWindow->setVisible(true);
+    dynamicsWindow->toFront(true);
+}
+
+void Workspace::openParallelEffects()
+{
+    if (!parallelWindow)
+    {
+        parallelWindow = std::make_unique<PanelWindow>(ru("Эффекты второй цепочки"));
+        parallelWindow->setLookAndFeel(&theme);
+        auto panel = std::make_unique<EffectsPanel>(false);
+        panel->onChange = [this](const Effects& value)
+        {
+            processing.parallelEffects = value;
+            syncProcessing();
+        };
+        parallelWindow->setContentOwned(panel.release(), true);
+        parallelWindow->centreAroundComponent(this, parallelWindow->getWidth(), parallelWindow->getHeight());
+    }
+    static_cast<EffectsPanel*>(parallelWindow->getContentComponent())->set(processing.parallelEffects);
+    parallelWindow->setVisible(true);
+    parallelWindow->toFront(true);
+}
+
+void Workspace::openAutomation()
+{
+    if (busy || !freezeCapture()) return;
+    if (!automationWindow)
+    {
+        automationWindow = std::make_unique<PanelWindow>(ru("Автоматизация"));
+        automationWindow->setLookAndFeel(&theme);
+        auto panel = std::make_unique<AutomationPanel>();
+        panel->onChange = [this](const Automation& automation)
+        {
+            processing.automation = automation;
+            syncProcessing();
+        };
+        automationWindow->setContentOwned(panel.release(), true);
+        automationWindow->centreAroundComponent(this, automationWindow->getWidth(), automationWindow->getHeight());
+    }
+    static_cast<AutomationPanel*>(automationWindow->getContentComponent())
+        ->set(processing.automation, source->audio.getNumSamples() / source->rate);
+    automationWindow->setVisible(true);
+    automationWindow->toFront(true);
+    report(ru("Автоматизация работает в прослушивании файла и при экспорте."));
+}
+
+void Workspace::updateAdvancedPanels()
+{
+    if (dynamicsWindow)
+        static_cast<DynamicsPanel*>(dynamicsWindow->getContentComponent())->set(processing.dynamic, processing.mix);
+    if (parallelWindow)
+        static_cast<EffectsPanel*>(parallelWindow->getContentComponent())->set(processing.parallelEffects);
+    if (automationWindow)
+        static_cast<AutomationPanel*>(automationWindow->getContentComponent())->set(processing.automation,
+            source ? source->audio.getNumSamples() / source->rate : 0.0);
+}
+
+void Workspace::openTexture()
+{
+    if (busy || juce::Component::getCurrentlyModalComponent() != nullptr || !freezeCapture()) return;
+    if (!textureWindow)
+    {
+        textureWindow = std::make_unique<PanelWindow>(ru("Гранулы и спектральная заморозка"));
+        textureWindow->setLookAndFeel(&theme);
+        auto panel = std::make_unique<TexturePanel>();
+        panel->onApply = [this](bool freeze, GrainOptions options, float seconds)
+        {
+            textureWindow->closeButtonPressed();
+            if (busy || !source) return;
+            const auto [first, end] = selectionFrames();
+            renderEdit(SourceEdit::texture, ru("Создание звука…"), freeze ? ru("Заморозка готова") : ru("Гранулярная обработка готова"),
+                [freeze, options, seconds, first, end](const Clip& clip)
+                {
+                    return freeze ? renderSpectralFreeze(clip, first + (end - first) / 2, seconds)
+                                  : renderGrains(clip, first, end, options);
+                });
+        };
+        textureWindow->setContentOwned(panel.release(), true);
+    }
+    static_cast<TexturePanel*>(textureWindow->getContentComponent())->setSelection(plots.hasSelection());
+    textureWindow->centreAroundComponent(this, textureWindow->getWidth(), textureWindow->getHeight());
+    textureWindow->setVisible(true);
+    textureWindow->enterModalState(true);
+}
+
+void Workspace::applyBrush()
+{
+    if (busy || !source || plots.brushMarks().empty()) return;
+    renderEdit(SourceEdit::brush, ru("Спектральная кисть…"), ru("Кисть применена"),
+        [marks = plots.brushMarks()](const Clip& clip) { return applySpectralBrush(clip, marks); });
+}
+
+void Workspace::renderEdit(SourceEdit edit, juce::String activity, juce::String ready, std::function<ClipPtr(const Clip&)> modify)
+{
+    if (busy || !source) return;
+    engine.stopPreview();
+    replayAfterEdit = false;
+    ++previewRequest;
+    runJob([this, original = source, modify = std::move(modify), edit, ready, settings = processing,
+            request = ++sourceRequest, version = timelineVersion]() -> Task
+    {
+        auto updated = modify(*original);
+        auto timeline = updated ? buildTimeline(*updated, settings) : Timeline{};
+        return [this, original, updated = std::move(updated), timeline = std::move(timeline), edit, ready, request, version]() mutable
+        {
+            if (request != sourceRequest) return;
+            if (!updated)
+            {
+                showWork(Notice::error, ru("Не удалось обработать участок. Проверь длину выделения."));
+                return;
+            }
+            beforeAdvanced = edit == SourceEdit::undo ? ClipPtr{} : original;
+            beforeNoise.reset();
+            const auto fixedLength = updated->audio.getNumSamples() == original->audio.getNumSamples() && edit != SourceEdit::texture;
+            source = std::move(updated);
+            sourceLabel.setText(source->name, juce::dontSendNotification);
+            plots.setWaveformSource(source, fixedLength);
+            if (!fixedLength) plots.clearSelection();
+            plots.clearBrush();
+            plots.setTimeline(std::move(timeline));
+            viewDeadline = version != timelineVersion ? juce::Time::currentTimeMillis() : 0;
+            ++timelineVersion;
+            updateAdvancedPanels();
+            showWork(Notice::ready, ready);
+        };
+    }, JobKind::edit, activity);
+}
+
 void Workspace::pointDialog(int index)
 {
     if (index < 0 || index >= processing.eq.pointCount || juce::Component::getCurrentlyModalComponent())
@@ -1023,6 +1216,7 @@ void Workspace::switchSlot(int slot)
     slotB.setToggleState(slot == 1, juce::dontSendNotification);
     if (effectsWindow)
         static_cast<EffectsPanel*>(effectsWindow->getContentComponent())->set(processing.effects);
+    updateAdvancedPanels();
     if (source && engine.isPlaying() && !libraryPreview)
     {
         replayAfterEdit = true;
@@ -1067,6 +1261,7 @@ void Workspace::presetMenu()
                         if (safe->effectsWindow)
                             static_cast<EffectsPanel*>(safe->effectsWindow->getContentComponent())->set(preset->effects);
                         safe->updateZone();
+                        safe->updateAdvancedPanels();
                         safe->syncProcessing();
                         safe->report(ru("Пресет загружен: ") + path.getFileNameWithoutExtension());
                     }
@@ -1117,6 +1312,8 @@ void Workspace::pitchDialog()
                     }
                     source = std::move(shifted);
                     beforeNoise.reset();
+                    beforeAdvanced.reset();
+                    updateAdvancedPanels();
                     frozen = true;
                     sourceLabel.setText(source->name + ru(" · тон"), juce::dontSendNotification);
                     plots.clearSelection();
@@ -1190,6 +1387,7 @@ void Workspace::cleanSource(NoiseReduction options)
                 return;
             }
             if (!beforeNoise) beforeNoise = original;
+            beforeAdvanced.reset();
             source = std::move(reduced);
             const auto title = source->name + ru(" · шум подавлен");
             sourceLabel.setText(title, juce::dontSendNotification);
@@ -1319,6 +1517,9 @@ void Workspace::chooseTool(Plots::Tool tool)
     draw.setToggleState(tool == Plots::Tool::draw, juce::dontSendNotification);
     pointTool.setToggleState(tool == Plots::Tool::point, juce::dontSendNotification);
     plots.setTool(tool);
+    advanced.setButtonText(tool == Plots::Tool::brush ? ru("Кисть · действия") : ru("Глубокая обработка"));
+    if (tool == Plots::Tool::brush)
+        report(ru("Рисуй по спектрограмме. Enter — применить, правый щелчок — убрать мазок, колесо — размер."));
     if (tool == Plots::Tool::draw)
         report(ru("Кривая ЭК рисует широкую окраску звука. Выше 0 дБ — усиление, ниже — приглушение."));
     if (tool == Plots::Tool::point)
@@ -1370,6 +1571,8 @@ void Workspace::openFile()
                    }
                    source = std::move(clip);
                    beforeNoise.reset();
+                   beforeAdvanced.reset();
+                   updateAdvancedPanels();
                    plots.setWaveformSource(source);
                    frozen = false;
                    sourceLabel.setText(source->name, juce::dontSendNotification);
@@ -1391,6 +1594,8 @@ void Workspace::goLive()
     engine.stopPreview();
     source.reset();
     beforeNoise.reset();
+    beforeAdvanced.reset();
+    updateAdvancedPanels();
     showWork(Notice::idle, ru("Живой вход · выбери файл или запиши звук"));
     replayAfterEdit = false;
     plots.setWaveformSource({});
@@ -1416,6 +1621,7 @@ bool Workspace::freezeCapture()
     ++timelineVersion;
     source = std::move(capture.clip);
     plots.setWaveformSource(source);
+    updateAdvancedPanels();
     viewDeadline = juce::Time::currentTimeMillis() + 220;
     frozen = true;
     plots.setTimeline(std::move(capture.timeline));

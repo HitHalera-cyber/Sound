@@ -61,7 +61,7 @@ public:
     unsigned droppedFrames() const { return dropped.load(std::memory_order_relaxed); }
 
 private:
-    struct EqCommand { FilterDesign design; Effects effects; bool bypass{}; int rate{}; };
+    struct EqCommand { FilterDesign design; RoutingSettings routing; int rate{}; };
     struct Recording
     {
         std::unique_ptr<juce::TemporaryFile> file;
@@ -111,7 +111,7 @@ private:
     float monitorGain{}, previewGain{};
     std::array<FilterBank, 2> banks;
     FilterDesign currentDesign;
-    EffectsProcessor effects;
+    RoutingProcessor routing;
     std::array<Frame, 256> block{};
 
     // Capture worker state, also read under captureMutex by the GUI.

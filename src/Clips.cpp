@@ -86,8 +86,8 @@ ClipPtr makeSample(const Clip& source, int first, int end, const Processing& pro
     else
     {
         juce::ScopedNoDenormals noDenormals;
-        OfflineProcessor processor(processing, source.rate);
         const auto preroll = std::max(0, first - static_cast<int>(source.rate * 2.0));
+        OfflineProcessor processor(processing, source.rate, length, preroll);
         const auto* inL = source.audio.getReadPointer(0);
         const auto* inR = source.audio.getReadPointer(channels - 1);
         auto* outL = clip->audio.getWritePointer(0);

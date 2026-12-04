@@ -4,6 +4,7 @@
 #include "AudioEngine.h"
 #include "Russian.h"
 #include "EffectsPanel.h"
+#include "AdvancedPanels.h"
 #include "LiveSpectrum.h"
 #include "NoiseReduction.h"
 #include <bitset>
@@ -14,7 +15,7 @@ namespace sound
 class Plots final : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    enum class Tool { region, band, draw, point };
+    enum class Tool { region, band, draw, point, brush };
 
     void setTimeline(Timeline);
     void setProcessing(const Processing&, std::bitset<maxZones> selected);
@@ -26,6 +27,9 @@ public:
     void setPlayhead(double unit);
     std::pair<double, double> range() const;
     bool hasSelection() const;
+    bool brushing() const { return tool == Tool::brush; }
+    const std::vector<BrushStamp>& brushMarks() const { return stamps; }
+    void clearBrush();
 
     std::function<bool()> beginRegion;
     std::function<void(double, double, bool)> addZone;
@@ -37,6 +41,7 @@ public:
     void paint(juce::Graphics&) override;
     void resized() override;
     void mouseMove(const juce::MouseEvent&) override;
+    void mouseExit(const juce::MouseEvent&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
@@ -44,7 +49,7 @@ public:
     void mouseDoubleClick(const juce::MouseEvent&) override;
 
 private:
-    enum class Gesture { none, time, horizontalBand, verticalBand, curve, point };
+    enum class Gesture { none, time, horizontalBand, verticalBand, curve, point, brush };
 
     void updateImage();
     void updateResponse();
@@ -57,6 +62,8 @@ private:
     juce::Point<float> pointPosition(EqPoint) const;
     float gainAt(juce::Point<float>) const;
     void updateGesture(juce::Point<float>);
+    void paintBrush(juce::Graphics&) const;
+    void stampBrush(juce::Point<float>);
     void paintFrequencyGrid(juce::Graphics&) const;
     void paintSelections(juce::Graphics&) const;
 
@@ -67,6 +74,11 @@ private:
     std::bitset<maxZones> selectedZones;
     int previousPoint{-1}, draggedPoint{-1};
     float previousGain{};
+    float brushSize{19.0f};
+    juce::Point<float> lastStamp;
+    std::optional<juce::Point<float>> brushCursor;
+    std::vector<BrushStamp> stamps;
+    std::vector<std::size_t> strokes;
     Tool tool{Tool::region};
     Gesture gesture{Gesture::none};
     bool logarithmic{true};
@@ -91,7 +103,8 @@ private:
     using Job = std::function<Task()>;
     using FileAction = std::function<void(const juce::File&)>;
     enum class Notice { idle, working, ready, error, recording };
-    enum class JobKind { background, importing, sample, noise };
+    enum class JobKind { background, importing, sample, noise, edit };
+    enum class SourceEdit { brush, texture, undo };
 
     void initialiseAudio(bool permitted);
     void configureWidgets();
@@ -105,6 +118,14 @@ private:
     void openDeviceSettings();
     void openGuide();
     void openEffects();
+    void advancedMenu();
+    void openDynamics();
+    void openParallelEffects();
+    void openAutomation();
+    void openTexture();
+    void applyBrush();
+    void updateAdvancedPanels();
+    void renderEdit(SourceEdit, juce::String activity, juce::String ready, std::function<ClipPtr(const Clip&)>);
     void pointDialog(int index);
     void pitchDialog();
     void noiseDialog();
@@ -154,7 +175,7 @@ private:
     std::int64_t lastLiveFrame{-1}, lastInputFrame{-1};
     unsigned timelineVersion{}, sourceRequest{};
     juce::Rectangle<int> sidebar, workBadge, recordBadge;
-    ClipPtr source, beforeNoise;
+    ClipPtr source, beforeNoise, beforeAdvanced;
     JobKind jobKind{JobKind::background};
     Notice workTone{Notice::idle}, recordTone{Notice::idle};
     juce::String recordingName, recordingNotice;
@@ -164,6 +185,7 @@ private:
     juce::Array<juce::File> libraryFiles;
     std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<juce::DialogWindow> settingsWindow, guideWindow, effectsWindow, pitchWindow, noiseWindow;
+    std::unique_ptr<juce::DialogWindow> dynamicsWindow, parallelWindow, automationWindow, textureWindow;
     std::unique_ptr<juce::AlertWindow> pointEditor;
     juce::TooltipWindow tooltips{this, 600};
 
@@ -176,6 +198,7 @@ private:
     juce::TextButton pointTool{ru("Точки ЭК")}, allZones{ru("Все зоны")};
     juce::TextButton effectsButton{ru("Эффекты")}, presetButton{ru("Пресеты")}, dryButton{ru("Исходный")};
     juce::TextButton slotA{"A"}, slotB{"B"}, pitchButton{ru("Тон и форманты")};
+    juce::TextButton advanced{ru("Глубокая обработка")};
     juce::TextButton noiseButton{ru("Убрать шум")}, recordPause{ru("Пауза")};
     juce::TextButton zoomButton{ru("Масштаб")}, batchButton{ru("Пакетный экспорт")};
     juce::ToggleButton loop{ru("Цикл")}, snap{ru("По нулю")};

@@ -15,7 +15,7 @@ void EffectsProcessor::prepare(double sampleRate)
     room.setParameters(params);
     room.reset();
     for (auto* control : {&gateStrength, &gateFloor, &deEss, &compressorStrength, &compressorFloor,
-                          &limiterStrength, &ceiling, &drive, &chorus, &echo, &echoFrames, &reverb, &dryMix})
+                          &limiterStrength, &ceiling, &drive, &chorus, &echo, &echoFrames, &reverb})
         control->reset(rate, 0.02);
     writeIndex = 0;
     roomTail = 0;
@@ -27,7 +27,7 @@ void EffectsProcessor::prepare(double sampleRate)
     followRelease = 1.0f - std::exp(-1.0f / static_cast<float>(rate * 0.070));
     releaseLimiter = 1.0f - std::exp(-1.0f / static_cast<float>(rate * 0.045));
     splitCoefficient = 1.0f - std::exp(static_cast<float>(-2.0 * pi * std::min(rate * 0.20, 5500.0) / rate));
-    set({}, false, true);
+    set({}, true);
 }
 
 void EffectsProcessor::configure(Ramp& ramp, float value, bool immediate)
@@ -38,7 +38,7 @@ void EffectsProcessor::configure(Ramp& ramp, float value, bool immediate)
         ramp.setTargetValue(value);
 }
 
-void EffectsProcessor::set(const Effects& value, bool bypass, bool immediate)
+void EffectsProcessor::set(const Effects& value, bool immediate)
 {
     const auto dbGain = [](float db) { return std::pow(10.0f, db / 20.0f); };
     configure(gateStrength, value.gate > -80.0f ? 1.0f : 0.0f, immediate);
@@ -53,7 +53,6 @@ void EffectsProcessor::set(const Effects& value, bool bypass, bool immediate)
     configure(echo, value.echo / 100.0f, immediate);
     configure(echoFrames, static_cast<float>(rate * value.echoMs / 1000.0), immediate);
     configure(reverb, value.reverb / 100.0f, immediate);
-    configure(dryMix, bypass ? 1.0f : 0.0f, immediate);
 }
 
 EffectsProcessor::Stereo EffectsProcessor::delayed(float frames) const noexcept
@@ -68,7 +67,7 @@ EffectsProcessor::Stereo EffectsProcessor::delayed(float frames) const noexcept
             std::lerp(delay[first][1], delay[second][1], frac)};
 }
 
-void EffectsProcessor::process(float dryL, float dryR, float& left, float& right) noexcept
+void EffectsProcessor::process(float& left, float& right, float automatedDrive, float automatedReverb) noexcept
 {
     const auto magnitude = std::max(std::abs(left), std::abs(right));
     envelope += (magnitude - envelope) * (magnitude > envelope ? followAttack : followRelease);
@@ -93,7 +92,8 @@ void EffectsProcessor::process(float dryL, float dryR, float& left, float& right
     left -= highL * reduction;
     right -= highR * reduction;
 
-    const auto saturation = drive.getNextValue();
+    const auto driveSetting = drive.getNextValue();
+    const auto saturation = automatedDrive >= 0.0f ? automatedDrive : driveSetting;
     if (saturation > 0.0f)
     {
         const auto push = 1.0f + 7.0f * saturation;
@@ -128,7 +128,8 @@ void EffectsProcessor::process(float dryL, float dryR, float& left, float& right
     left += echoWet * repeat[0];
     right += echoWet * repeat[1];
 
-    const auto roomWet = reverb.getNextValue();
+    const auto roomSetting = reverb.getNextValue();
+    const auto roomWet = automatedReverb >= 0.0f ? automatedReverb : roomSetting;
     if (roomWet > 0.0f) roomTail = roomTailFrames;
     if (roomTail > 0)
     {
@@ -147,9 +148,142 @@ void EffectsProcessor::process(float dryL, float dryR, float& left, float& right
     limiterGain = std::min(target, limiterGain + (1.0f - limiterGain) * releaseLimiter);
     left *= std::lerp(1.0f, limiterGain, limit);
     right *= std::lerp(1.0f, limiterGain, limit);
+}
 
-    const auto bypass = dryMix.getNextValue();
-    left = std::lerp(left, dryL, bypass);
-    right = std::lerp(right, dryR, bypass);
+void DynamicEq::prepare(double sampleRate)
+{
+    rate = std::max(sampleRate, 1000.0);
+    state = {};
+    envelope = attenuation = 0.0f;
+    for (auto* control : {&amount, &frequency, &damping}) control->reset(rate, 0.02);
+    set({}, true);
+}
+
+void DynamicEq::set(DynamicBand band, bool immediate)
+{
+    const auto setRamp = [immediate](auto& ramp, float value)
+    {
+        if (immediate) ramp.setCurrentAndTargetValue(value);
+        else ramp.setTargetValue(value);
+    };
+    setRamp(amount, band.enabled ? 1.0f - std::pow(10.0f, -band.reduction / 20.0f) : 0.0f);
+    setRamp(frequency, static_cast<float>(std::tan(pi * std::clamp<double>(band.hz, 20.0, rate * 0.45) / rate)));
+    setRamp(damping, 1.0f / band.q);
+    threshold = std::pow(10.0f, band.threshold / 20.0f);
+    attack = 1.0f - std::exp(-1000.0f / static_cast<float>(band.attackMs * rate));
+    release = 1.0f - std::exp(-1000.0f / static_cast<float>(band.releaseMs * rate));
+}
+
+void DynamicEq::process(float& left, float& right) noexcept
+{
+    const auto depth = amount.getNextValue();
+    const auto g = frequency.getNextValue();
+    const auto k = damping.getNextValue();
+    if (depth <= 0.0f)
+    {
+        if (attenuation > 0.0f || envelope > 0.0f)
+        {
+            state = {};
+            envelope = attenuation = 0.0f;
+        }
+        return;
+    }
+
+    // Topology-preserving state-variable filter. k normalizes band-pass gain at the center.
+    const auto a = 1.0f / (1.0f + g * (g + k));
+    const auto band = [a, g, k](State& memory, float input)
+    {
+        const auto v = a * (memory.z1 + g * (input - memory.z2));
+        const auto low = memory.z2 + g * v;
+        memory.z1 = 2.0f * v - memory.z1;
+        memory.z2 = 2.0f * low - memory.z2;
+        return k * v;
+    };
+    const auto l = band(state[0], left);
+    const auto r = band(state[1], right);
+    const auto peak = std::max(std::abs(l), std::abs(r));
+    envelope += (peak - envelope) * (peak > envelope ? attack : release);
+    const auto target = depth * std::clamp((envelope - threshold) / threshold, 0.0f, 1.0f);
+    attenuation += (target - attenuation) * (target > attenuation ? attack : release);
+    left -= l * attenuation;
+    right -= r * attenuation;
+}
+
+void RoutingProcessor::prepare(double rate)
+{
+    main.prepare(rate);
+    parallel.prepare(rate);
+    dynamics.prepare(rate);
+    for (auto* control : {&dryLevel, &mainLevel, &parallelLevel, &bypass}) control->reset(rate, 0.02);
+    set({}, true);
+}
+
+void RoutingProcessor::set(const RoutingSettings& settings, bool immediate)
+{
+    main.set(settings.effects, immediate);
+    parallel.set(settings.parallelEffects, immediate);
+    dynamics.set(settings.dynamic, immediate);
+    const auto setRamp = [immediate](auto& ramp, float value)
+    {
+        if (immediate) ramp.setCurrentAndTargetValue(value);
+        else ramp.setTargetValue(value);
+    };
+    setRamp(dryLevel, settings.mix.dry * 0.01f);
+    setRamp(mainLevel, settings.mix.main * 0.01f);
+    setRamp(parallelLevel, settings.mix.parallel * 0.01f);
+    setRamp(bypass, settings.bypass ? 1.0f : 0.0f);
+}
+
+void RoutingProcessor::process(float dryL, float dryR, float& left, float& right, const AutomationValues* values) noexcept
+{
+    const auto automated = [values](AutomationTarget target, float fallback)
+    {
+        if (values == nullptr) return fallback;
+        const auto value = (*values)[static_cast<int>(target)];
+        return value >= 0.0f ? value : fallback;
+    };
+    const auto dry = automated(AutomationTarget::dry, dryLevel.getNextValue());
+    const auto mainGain = automated(AutomationTarget::main, mainLevel.getNextValue());
+    const auto parallelGain = automated(AutomationTarget::parallel, parallelLevel.getNextValue());
+    const auto dryMix = bypass.getNextValue();
+    auto extraL = dryL;
+    auto extraR = dryR;
+
+    dynamics.process(left, right);
+    main.process(left, right, automated(AutomationTarget::drive, -1.0f), automated(AutomationTarget::reverb, -1.0f));
+    if (parallelGain > 0.0f)
+        parallel.process(extraL, extraR);
+    const auto fader = automated(AutomationTarget::output, -1.0f);
+    const auto output = fader < 0.0f ? 1.0f : outputGain(fader);
+    left = std::lerp(output * (dry * dryL + mainGain * left + parallelGain * extraL), dryL, dryMix);
+    right = std::lerp(output * (dry * dryR + mainGain * right + parallelGain * extraR), dryR, dryMix);
+}
+
+OfflineProcessor::OfflineProcessor(const Processing& processing, double rate, int frames, int firstFrame)
+    : automation(processing.automation), position(firstFrame), length(std::max(1, frames - 1)),
+      automated(frames > 0 && std::any_of(automation.begin(), automation.end(), [](const auto& lane) { return lane.count > 0; }))
+{
+    bank.reset(processing.design(rate));
+    routing.prepare(rate);
+    routing.set(processing, true);
+}
+
+void OfflineProcessor::process(float& left, float& right)
+{
+    const auto dryL = left;
+    const auto dryR = right;
+    left = bank.process(0, left);
+    right = bank.process(1, right);
+    if (!automated)
+    {
+        routing.process(dryL, dryR, left, right);
+        return;
+    }
+
+    AutomationValues values;
+    const auto time = static_cast<float>(position++) / length;
+    for (int i = 0; i < automationTargetCount; ++i)
+        values[i] = automation[i].at(time);
+    routing.process(dryL, dryR, left, right, &values);
 }
 }

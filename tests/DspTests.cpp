@@ -1,4 +1,5 @@
 #include "Dsp.h"
+#include "Automation.h"
 #include "Ring.h"
 #include <iostream>
 
@@ -63,6 +64,14 @@ int main()
         full.points[i] = {2000.0 + 100.0 * i, 1.0f, 4.0f};
     const auto fullDesign = designFilters(full, 48000.0, 50.0);
     expect(fullDesign.count == maxSections, "All zones, points, curve bands and high-pass fit in the DSP bank");
+
+    AutomationLane lane;
+    expect(lane.at(0.5f) < 0.0f, "An empty automation lane uses the static parameter");
+    lane.count = 2;
+    lane.points[0] = {0.25f, 0.10f};
+    lane.points[1] = {0.75f, 0.90f};
+    expect(std::abs(lane.at(0.5f) - 0.5f) < 0.00001f, "Automation interpolates between points");
+    expect(lane.at(0.0f) == 0.10f && lane.at(1.0f) == 0.90f, "Automation holds its boundary values");
 
     Ring<int, 4> ring;
     expect(ring.write(6, [](int& value, auto i) { value = static_cast<int>(i); }) == 4,

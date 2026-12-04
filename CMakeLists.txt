@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Sound VERSION 0.4.0 LANGUAGES C CXX)
+project(Sound VERSION 0.5.0 LANGUAGES C CXX)
 
 include(CTest)
 option(SOUND_ENABLE_JACK "Build JACK support on Linux (requires JACK headers)" ON)
@@ -18,7 +18,7 @@ juce_add_gui_app(Sound PRODUCT_NAME "Sound"
     COMPANY_NAME "Sound" BUNDLE_ID "app.sound.workspace"
     MICROPHONE_PERMISSION_ENABLED TRUE
     MICROPHONE_PERMISSION_TEXT "Sound использует микрофон для мониторинга и записи.")
-target_sources(Sound PRIVATE src/Main.cpp src/Workspace.cpp src/Plots.cpp src/AudioEngine.cpp src/Timeline.cpp src/Clips.cpp src/Processing.cpp src/Pitch.cpp src/NoiseReduction.cpp src/EffectsPanel.cpp src/LiveSpectrum.cpp)
+target_sources(Sound PRIVATE src/Main.cpp src/Workspace.cpp src/Plots.cpp src/AudioEngine.cpp src/Timeline.cpp src/Clips.cpp src/Processing.cpp src/Pitch.cpp src/NoiseReduction.cpp src/EffectsPanel.cpp src/LiveSpectrum.cpp src/SpectralTools.cpp src/AdvancedPanels.cpp)
 target_compile_features(Sound PRIVATE cxx_std_20)
 juce_add_binary_data(SoundManual HEADER_NAME SoundManual.h NAMESPACE SoundManual SOURCES MANUAL.txt)
 target_compile_definitions(Sound PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 SOUND_VERSION="${PROJECT_VERSION}")

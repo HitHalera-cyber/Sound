@@ -53,6 +53,7 @@ void Plots::setWaveformSource(ClipPtr clip, bool preserveZoom)
     {
         viewStart = 0.0;
         viewEnd = 1.0;
+        clearBrush();
     }
     repaint();
 }
@@ -117,6 +118,7 @@ float Plots::gainAt(juce::Point<float> at) const
 void Plots::setTool(Tool mode)
 {
     tool = mode;
+    brushCursor.reset();
     gesture = Gesture::none;
     setMouseCursor(juce::MouseCursor::CrosshairCursor);
     repaint();
@@ -455,6 +457,7 @@ void Plots::paint(juce::Graphics& g)
                juce::Justification::centredRight);
 
     paintSelections(g);
+    paintBrush(g);
     if (processing.eq.count != 0 || design.count != 0 || tool == Tool::draw || tool == Tool::point)
     {
         g.setColour(lavender);
@@ -489,9 +492,64 @@ void Plots::paint(juce::Graphics& g)
     }
 }
 
+void Plots::clearBrush()
+{
+    stamps.clear();
+    strokes.clear();
+    repaint();
+}
+
+void Plots::stampBrush(juce::Point<float> at)
+{
+    if (stamps.size() >= 4096) return;
+    const auto time = std::lerp(viewStart, viewEnd, unitX(at, spectrogramArea));
+    const auto radius = std::max((viewEnd - viewStart) * brushSize / spectrogramArea.getWidth(),
+                                 0.012 / std::max(0.01, timeline.seconds));
+    const auto high = frequency(unitY(at.translated(0.0f, -brushSize * 0.65f)));
+    const auto low = frequency(unitY(at.translated(0.0f, brushSize * 0.65f)));
+    stamps.push_back({time, radius, low, high, 36.0f});
+}
+
+void Plots::paintBrush(juce::Graphics& g) const
+{
+    if (stamps.empty() && !brushCursor) return;
+    juce::Graphics::ScopedSaveState save(g);
+    g.reduceClipRegion(spectrogramArea);
+    juce::Path mask;
+    for (const auto& stamp : stamps)
+    {
+        const auto start = spectrogramArea.getX() + static_cast<float>(viewUnit(stamp.centre - stamp.radius)) * spectrogramArea.getWidth();
+        const auto end = spectrogramArea.getX() + static_cast<float>(viewUnit(stamp.centre + stamp.radius)) * spectrogramArea.getWidth();
+        if (end < spectrogramArea.getX() || start > spectrogramArea.getRight()) continue;
+        const auto top = spectrogramArea.getBottom() - position(stamp.highHz) * spectrogramArea.getHeight();
+        const auto bottom = spectrogramArea.getBottom() - position(stamp.lowHz) * spectrogramArea.getHeight();
+        mask.addEllipse(start, top, end - start, bottom - top);
+    }
+    mask.setUsingNonZeroWinding(true);
+    g.setColour(juce::Colour(0x9ee69c61));
+    g.fillPath(mask);
+    if (brushCursor)
+    {
+        const auto w = brushSize * 2.0f;
+        const auto h = brushSize * 1.3f;
+        g.setColour(juce::Colour(0xffe69c61));
+        g.drawEllipse(brushCursor->x - w / 2.0f, brushCursor->y - h / 2.0f, w, h, 1.2f);
+    }
+}
+
 void Plots::mouseMove(const juce::MouseEvent& event)
 {
     const auto at = event.getPosition();
+    if (tool == Tool::brush && spectrogramArea.contains(at))
+    {
+        brushCursor = event.position;
+        repaint(spectrogramArea);
+    }
+    else if (brushCursor)
+    {
+        brushCursor.reset();
+        repaint(spectrogramArea);
+    }
     if (wavePanel.withHeight(32).contains(at))
         setTooltip(ru("Волновая форма показывает громкие и тихие места. Выдели по горизонтали участок для нарезки."));
     else if (spectrogramPanel.withHeight(32).contains(at))
@@ -502,10 +560,37 @@ void Plots::mouseMove(const juce::MouseEvent& event)
         setTooltip({});
 }
 
+void Plots::mouseExit(const juce::MouseEvent&)
+{
+    if (!brushCursor) return;
+    brushCursor.reset();
+    repaint(spectrogramArea);
+}
+
 void Plots::mouseDown(const juce::MouseEvent& event)
 {
     const auto pt = event.position;
-    if (waveArea.contains(event.getPosition()) || (tool == Tool::region && spectrogramArea.contains(event.getPosition())))
+    if (tool == Tool::brush && spectrogramArea.contains(event.getPosition()))
+    {
+        if (event.mods.isPopupMenu())
+        {
+            if (!strokes.empty())
+            {
+                stamps.resize(strokes.back());
+                strokes.pop_back();
+                repaint();
+            }
+            return;
+        }
+
+        if (stamps.size() >= 4096 || (beginRegion && !beginRegion())) return;
+        grabKeyboardFocus();
+        gesture = Gesture::brush;
+        strokes.push_back(stamps.size());
+        lastStamp = pt;
+        stampBrush(pt);
+    }
+    else if (waveArea.contains(event.getPosition()) || (tool == Tool::region && spectrogramArea.contains(event.getPosition())))
     {
         if (beginRegion && !beginRegion())
             return;
@@ -572,6 +657,21 @@ void Plots::updateGesture(juce::Point<float> pt)
                 editPoint(draggedPoint, point);
             }
             break;
+        case Gesture::brush:
+        {
+            brushCursor = spectrogramArea.contains(pt.toInt()) ? std::optional{pt} : std::nullopt;
+            const auto distance = lastStamp.getDistanceFrom(pt);
+            const auto step = std::max(3.0f, brushSize * 0.4f);
+            if (distance < step) break;
+            const auto pieces = std::max(1, static_cast<int>(distance / step));
+            for (int i = 1; i <= pieces; ++i)
+            {
+                const auto t = i / static_cast<float>(pieces);
+                stampBrush({std::lerp(lastStamp.x, pt.x, t), std::lerp(lastStamp.y, pt.y, t)});
+            }
+            lastStamp = pt;
+            break;
+        }
         case Gesture::none: break;
     }
 }
@@ -621,6 +721,14 @@ void Plots::mouseDoubleClick(const juce::MouseEvent& event)
 
 void Plots::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
 {
+    if (tool == Tool::brush && spectrogramArea.contains(event.getPosition()) && !event.mods.isShiftDown())
+    {
+        brushSize = std::clamp(brushSize * std::exp2(wheel.deltaY), 5.0f, 60.0f);
+        brushCursor = event.position;
+        repaint(spectrogramArea);
+        return;
+    }
+
     if (tool == Tool::point && spectrumArea.contains(event.getPosition()) && editPoint)
     {
         if (const auto i = pointAt(event.position); i >= 0)

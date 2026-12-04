@@ -41,7 +41,7 @@ void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
     fadeFrames = std::max(1, runningRate / 80);
     for (auto& bank : banks) bank.reset();
     currentDesign = {};
-    effects.prepare(runningRate);
+    routing.prepare(runningRate);
     version.fetch_add(1);
 }
 
@@ -60,7 +60,7 @@ bool AudioEngine::setProcessing(const Processing& processing)
     if (currentRate > 0)
     {
         const auto design = processing.design(currentRate);
-        return commands.write(1, [&](EqCommand& command, auto) { command = {design, processing.effects, processing.bypass, currentRate}; }) == 1;
+        return commands.write(1, [&](EqCommand& command, auto) { command = {design, processing, currentRate}; }) == 1;
     }
     return false;
 }
@@ -91,7 +91,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* in, int i
         });
         if (newest.rate != 0)
         {
-            effects.set(newest.effects, newest.bypass);
+            routing.set(newest.routing);
             if (newest.design != currentDesign)
             {
                 currentDesign = newest.design;
@@ -134,7 +134,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* in, int i
                     activeBank = 1 - activeBank;
             }
 
-            effects.process(left, right, l, r);
+            routing.process(left, right, l, r);
             block[static_cast<std::size_t>(frame)] = {frameIndex + frame, l, r, left, right, runningRate};
             monitorGain += std::clamp(target - monitorGain, -step, step);
             l *= monitorGain;
