@@ -90,6 +90,55 @@ private:
     juce::Label levelLabel, hint;
 };
 
+class PitchPanel final : public juce::Component
+{
+public:
+    PitchPanel()
+    {
+        title.setText(ru("Обработка всего открытого файла или снимка входа"), juce::dontSendNotification);
+        pitchLabel.setText(ru("Высота тона"), juce::dontSendNotification);
+        formantsLabel.setText(ru("Форманты"), juce::dontSendNotification);
+        for (auto* component : std::initializer_list<juce::Component*>{&title, &pitchLabel, &formantsLabel, &pitch, &formants, &apply})
+            addAndMakeVisible(component);
+        for (auto* slider : {&pitch, &formants})
+        {
+            slider->setSliderStyle(juce::Slider::LinearHorizontal);
+            slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 85, 24);
+            slider->setTextValueSuffix(ru(" пт."));
+            slider->setDoubleClickReturnValue(true, 0.0);
+        }
+        pitch.setRange(-12.0, 12.0, 1.0);
+        formants.setRange(-8.0, 8.0, 1.0);
+        pitch.setValue(0.0);
+        formants.setValue(0.0);
+        apply.onClick = [this]
+        {
+            if (onApply) onApply(static_cast<float>(pitch.getValue()), static_cast<float>(formants.getValue()));
+        };
+        setSize(485, 174);
+    }
+
+    void resized() override
+    {
+        auto body = getLocalBounds().reduced(14);
+        title.setBounds(body.removeFromTop(31));
+        auto row = body.removeFromTop(32);
+        pitchLabel.setBounds(row.removeFromLeft(124));
+        pitch.setBounds(row);
+        row = body.removeFromTop(32);
+        formantsLabel.setBounds(row.removeFromLeft(124));
+        formants.setBounds(row);
+        apply.setBounds(body.removeFromBottom(30).removeFromRight(145));
+    }
+
+    std::function<void(float, float)> onApply;
+
+private:
+    juce::Label title, pitchLabel, formantsLabel;
+    juce::Slider pitch, formants;
+    juce::TextButton apply{ru("Обработать")};
+};
+
 juce::juce_wchar shortcutKey(juce::juce_wchar character)
 {
     const auto key = juce::CharacterFunctions::toLowerCase(character);
@@ -143,6 +192,9 @@ Workspace::Workspace()
 Workspace::~Workspace()
 {
     stopTimer();
+    pointEditor.reset();
+    pitchWindow.reset();
+    effectsWindow.reset();
     guideWindow.reset();
     settingsWindow.reset();
     const auto folder = libraryPath.getParentDirectory();
@@ -187,7 +239,9 @@ void Workspace::configureWidgets()
         &live, &open, &device, &guide, &monitor, &record, &audition, &exportSource,
         &regions, &bands, &draw, &removeZone, &clearCurve, &create, &playSample, &exportSample,
         &cut, &normalize, &trim, &fade, &buffer, &axis, &zoneList, &bitDepth, &gain,
-        &sourceLabel, &deviceLabel, &statusLabel, &eqHeading, &sampleHeading, &libraryHeading, &library, &plots})
+        &sourceLabel, &deviceLabel, &statusLabel, &eqHeading, &sampleHeading, &libraryHeading, &library, &plots,
+        &pointTool, &allZones, &effectsButton, &presetButton, &dryButton, &slotA, &slotB, &pitchButton,
+        &zoomButton, &batchButton, &loop, &snap})
         addAndMakeVisible(component);
 
     deviceLabel.setFont(font(11.0f));
@@ -211,7 +265,15 @@ void Workspace::configureWidgets()
     gain.setTextValueSuffix(ru(" дБ"));
     gain.setDoubleClickReturnValue(true, 0.0);
     zoneList.setTextWhenNothingSelected(ru("Выберите зону"));
-    zoneList.onChange = [this] { activeZone = zoneList.getSelectedId() - 1; updateZone(); };
+    zoneList.onChange = [this]
+    {
+        if (const auto i = zoneList.getSelectedId() - 1; i >= 0 && i < processing.eq.count)
+        {
+            selectedZones.reset();
+            selectedZones.set(i);
+            updateZone();
+        }
+    };
 
     axis.addItem(ru("Лог. шкала"), 1);
     axis.addItem(ru("Лин. шкала"), 2);
@@ -233,6 +295,27 @@ void Workspace::configureWidgets()
     bitDepth.setSelectedId(24, juce::dontSendNotification);
     fade.setToggleState(true, juce::dontSendNotification);
     library.setModel(this);
+    library.setMultipleSelectionEnabled(true);
+    dryButton.setClickingTogglesState(true);
+    dryButton.onClick = [this]
+    {
+        processing.bypass = dryButton.getToggleState();
+        if (source && engine.isPlaying() && !libraryPreview)
+        {
+            replayAfterEdit = true;
+            engine.stopPreview();
+        }
+        syncProcessing();
+    };
+    slotA.setToggleState(true, juce::dontSendNotification);
+    slotA.onClick = [this] { switchSlot(0); };
+    slotB.onClick = [this] { switchSlot(1); };
+    effectsButton.onClick = [this] { openEffects(); };
+    presetButton.onClick = [this] { presetMenu(); };
+    pitchButton.onClick = [this] { pitchDialog(); };
+    zoomButton.onClick = [this] { if (freezeCapture()) plots.toggleZoom(); };
+    loop.onClick = [this] { engine.setLoop(loop.getToggleState()); };
+    batchButton.onClick = [this] { exportBatch(); };
     library.setRowHeight(29);
     library.setOutlineThickness(1);
 
@@ -248,71 +331,119 @@ void Workspace::configureWidgets()
     regions.onClick = [this] { chooseTool(Plots::Tool::region); };
     bands.onClick = [this] { chooseTool(Plots::Tool::band); };
     draw.onClick = [this] { chooseTool(Plots::Tool::draw); };
+    pointTool.onClick = [this] { chooseTool(Plots::Tool::point); };
+    allZones.onClick = [this]
+    {
+        const auto allSelected = static_cast<int>(selectedZones.count()) == processing.eq.count;
+        for (int i = 0; i < processing.eq.count; ++i)
+            selectedZones.set(i, !allSelected);
+        updateZone();
+    };
     gain.onValueChange = [this]
     {
-        if (activeZone >= 0)
-        {
-            eq.zones[activeZone].gain = static_cast<float>(gain.getValue());
-            syncEq();
-        }
+        for (int i = 0; i < processing.eq.count; ++i)
+            if (selectedZones.test(i))
+            {
+                processing.eq.zones[i].gain = static_cast<float>(gain.getValue());
+                processing.eq.zones[i].cut = false;
+            }
+        syncProcessing();
     };
     cut.onClick = [this]
     {
-        if (activeZone >= 0)
-        {
-            eq.zones[activeZone].cut = cut.getToggleState();
-            updateZone();
-            syncEq();
-        }
+        for (int i = 0; i < processing.eq.count; ++i)
+            if (selectedZones.test(i)) processing.eq.zones[i].cut = cut.getToggleState();
+        updateZone();
+        syncProcessing();
     };
     removeZone.onClick = [this]
     {
-        if (activeZone < 0)
-            return;
-        for (auto i = activeZone; i + 1 < eq.count; ++i)
-            eq.zones[i] = eq.zones[i + 1];
-        --eq.count;
-        activeZone = std::min(activeZone, eq.count - 1);
+        if (selectedZones.none()) return;
+        auto& eq = processing.eq;
+        int remaining = 0;
+        for (int i = 0; i < eq.count; ++i)
+            if (!selectedZones.test(i))
+                eq.zones[remaining++] = eq.zones[i];
+        eq.count = remaining;
+        selectedZones.reset();
         updateZone();
-        syncEq();
+        syncProcessing();
     };
-    clearCurve.onClick = [this] { eq.curve.fill(0.0f); syncEq(); };
+    clearCurve.onClick = [this]
+    {
+        processing.eq.curve.fill(0.0f);
+        processing.eq.pointCount = 0;
+        syncProcessing();
+    };
 
     create.onClick = [this] { createSample(); };
     playSample.onClick = [this] { previewLibrary(); };
     exportSample.onClick = [this] { exportAudio(true); };
 
     plots.beginRegion = [this] { return freezeCapture(); };
-    plots.addZone = [this](double low, double high)
+    plots.addZone = [this](double low, double high, bool add)
     {
-        if (high - low < 1.0)
-            return;
+        auto& eq = processing.eq;
+        if (high - low < 1.0) return;
         if (eq.count >= maxZones)
         {
-            report(ru("Можно использовать до восьми зон"));
+            report(ru("Можно использовать до 12 зон"));
             return;
         }
-        activeZone = eq.count++;
-        eq.zones[activeZone] = {low, high, -6.0f, false};
+        if (!add) selectedZones.reset();
+        selectedZones.set(eq.count);
+        eq.zones[eq.count++] = {low, high, -6.0f, false};
         updateZone();
-        syncEq();
+        syncProcessing();
+    };
+    plots.selectZone = [this](int index, bool add)
+    {
+        if (!add) selectedZones.reset();
+        if (index >= 0)
+            selectedZones.flip(index);
+        updateZone();
+    };
+    plots.editPoint = [this](int index, EqPoint point)
+    {
+        auto& eq = processing.eq;
+        if (index < 0)
+        {
+            if (eq.pointCount == maxEqPoints)
+            {
+                report(ru("Можно использовать до 16 точек ЭК"));
+                return -1;
+            }
+            index = eq.pointCount++;
+        }
+        eq.points[index] = point;
+        syncProcessing();
+        return index;
+    };
+    plots.editPointDetails = [this](int i) { pointDialog(i); };
+    plots.removePoint = [this](int index)
+    {
+        auto& eq = processing.eq;
+        for (int i = index; i + 1 < eq.pointCount; ++i)
+            eq.points[i] = eq.points[i + 1];
+        --eq.pointCount;
+        syncProcessing();
     };
     plots.drawCurve = [this](int point, int previous, float db)
     {
         if (previous >= 0 && point != previous)
         {
-            const auto priorGain = eq.curve[previous];
+            const auto priorGain = processing.eq.curve[previous];
             for (auto i = std::min(point, previous); i <= std::max(point, previous); ++i)
-                eq.curve[i] = priorGain + (db - priorGain) * (i - previous) / (point - previous);
+                processing.eq.curve[i] = priorGain + (db - priorGain) * (i - previous) / (point - previous);
         }
-        eq.curve[point] = db;
-        syncEq();
+        processing.eq.curve[point] = db;
+        syncProcessing();
     };
 
     const auto tooltipKeys = std::initializer_list<std::pair<juce::TextButton*, const char*>>{
         {&monitor, "M / Ь"}, {&record, "R / К"}, {&audition, "Пробел"}, {&open, "Ctrl/Cmd+O / Щ"},
         {&exportSource, "Ctrl/Cmd+E / У"}, {&live, "L / Д"}, {&create, "S / Ы"}, {&guide, "F1"},
-        {&regions, "1"}, {&bands, "2"}, {&draw, "3"}, {&removeZone, "Delete"},
+        {&regions, "1"}, {&bands, "Ctrl/Shift + щелчок или перетаскивание"}, {&draw, "3"}, {&pointTool, "4: колесо меняет ширину, двойной щелчок удаляет"}, {&removeZone, "Delete"},
         {&playSample, "P / З"}, {&exportSample, "Ctrl/Cmd+Shift+E / У"}, {&clearCurve, "Shift+C / С"}};
     for (const auto& [button, key] : tooltipKeys)
         button->setTooltip(ru(key));
@@ -371,8 +502,12 @@ void Workspace::resized()
     top.removeFromRight(7);
     axis.setBounds(top.removeFromRight(114));
     top.removeFromRight(7);
-    const auto sourceWidth = std::max(155, top.getWidth() - 421);
-    placeRow(top, {{&sourceLabel, sourceWidth}, {&live, 78}, {&regions, 116}, {&bands, 99}, {&draw, 93}});
+    const auto sourceWidth = std::max(155, top.getWidth() - 505);
+    placeRow(top, {{&sourceLabel, sourceWidth}, {&live, 78}, {&regions, 116}, {&bands, 99}, {&draw, 93}, {&pointTool, 85}});
+    root.removeFromTop(6);
+    auto processingBar = root.removeFromTop(30);
+    placeRow(processingBar, {{&effectsButton, 92}, {&presetButton, 84}, {&slotA, 34}, {&slotB, 34},
+                            {&dryButton, 94}, {&pitchButton, 137}, {&zoomButton, 90}, {&loop, 73}});
     root.removeFromTop(9);
 
     sidebar = root.removeFromRight(298);
@@ -382,7 +517,10 @@ void Workspace::resized()
     auto side = sidebar.reduced(13);
     eqHeading.setBounds(side.removeFromTop(29));
     side.removeFromTop(4);
-    zoneList.setBounds(side.removeFromTop(29));
+    auto zoneRow = side.removeFromTop(29);
+    allZones.setBounds(zoneRow.removeFromRight(83));
+    zoneRow.removeFromRight(7);
+    zoneList.setBounds(zoneRow);
     side.removeFromTop(5);
     gain.setBounds(side.removeFromTop(31));
     cut.setBounds(side.removeFromTop(26));
@@ -391,7 +529,7 @@ void Workspace::resized()
 
     sampleHeading.setBounds(side.removeFromTop(26));
     placeRow(side.removeFromTop(26), {{&normalize, 130}, {&trim, 135}});
-    fade.setBounds(side.removeFromTop(25));
+    placeRow(side.removeFromTop(25), {{&fade, 130}, {&snap, 135}});
     side.removeFromTop(5);
     create.setBounds(side.removeFromTop(31));
     side.removeFromTop(15);
@@ -400,7 +538,7 @@ void Workspace::resized()
     auto exportRow = side.removeFromBottom(29);
     auto playRow = side.removeFromBottom(29);
     playRow.removeFromBottom(4);
-    playSample.setBounds(playRow);
+    placeRow(playRow, {{&playSample, 126}, {&batchButton, 139}});
     bitDepth.setBounds(exportRow.removeFromLeft(112));
     exportRow.removeFromLeft(7);
     exportSample.setBounds(exportRow);
@@ -424,11 +562,12 @@ bool Workspace::keyPressed(const juce::KeyPress& key)
     if (key == juce::KeyPress::spaceKey) { previewSource(); return true; }
     if (key == juce::KeyPress::escapeKey)
     {
+        replayAfterEdit = false;
         engine.stopPreview();
         plots.clearSelection();
         return true;
     }
-    if (key == juce::KeyPress::deleteKey && activeZone >= 0)
+    if (key == juce::KeyPress::deleteKey && selectedZones.any())
     {
         removeZone.onClick();
         return true;
@@ -444,6 +583,7 @@ bool Workspace::keyPressed(const juce::KeyPress& key)
         case '1': chooseTool(Plots::Tool::region); return true;
         case '2': chooseTool(Plots::Tool::band); return true;
         case '3': chooseTool(Plots::Tool::draw); return true;
+        case '4': chooseTool(Plots::Tool::point); return true;
         case 'c': if (modifiers.isShiftDown()) { clearCurve.onClick(); return true; } break;
         default: break;
     }
@@ -458,14 +598,14 @@ void Workspace::timerCallback()
     {
         currentRate = rate;
         seenDeviceVersion = version;
-        eqDirty = true;
+        processingDirty = true;
         updateBufferOptions();
     }
     if (auto* active = engine.devices().getCurrentAudioDevice();
         active != nullptr && pendingBuffer == 0 && active->getCurrentBufferSizeSamples() != buffer.getSelectedId())
         updateBufferOptions();
-    if (eqDirty && engine.setEq(eq))
-        eqDirty = false;
+    if (processingDirty && engine.setProcessing(processing))
+        processingDirty = false;
 
     if (pendingBuffer != 0 && engine.monitorIsQuiet() && !engine.isPlaying())
     {
@@ -476,6 +616,11 @@ void Workspace::timerCallback()
     if (!source && !frozen)
         if (auto timeline = engine.liveTimeline(lastLiveFrame))
             plots.setTimeline(std::move(*timeline));
+    if (replayAfterEdit && !engine.isPlaying() && !busy)
+    {
+        replayAfterEdit = false;
+        previewSource();
+    }
     if (viewDeadline != 0 && juce::Time::currentTimeMillis() >= viewDeadline && !busy)
         refreshTimeline();
 
@@ -532,6 +677,9 @@ void Workspace::updateControls()
     create.setEnabled(!busy && material);
     exportSource.setEnabled(!busy && material);
     playSample.setEnabled(playing || (!busy && hasSelection && engine.outputChannels() > 0));
+    batchButton.setEnabled(!busy && hasSelection);
+    pitchButton.setEnabled(!busy && material);
+    zoomButton.setEnabled(material);
     exportSample.setEnabled(!busy && hasSelection);
     live.setEnabled(source != nullptr || frozen);
     open.setEnabled(!busy);
@@ -579,7 +727,7 @@ void Workspace::applyBuffer(int size)
             report(ru("Размер буфера  ") + juce::String(actual) + ru(" сэмпл."));
         }
     }
-    eqDirty = !engine.setEq(eq);
+    processingDirty = !engine.setProcessing(processing);
     updateBufferOptions();
 }
 
@@ -632,6 +780,186 @@ void Workspace::openGuide()
     guideWindow->enterModalState(true);
 }
 
+void Workspace::openEffects()
+{
+    if (!effectsWindow)
+    {
+        effectsWindow = std::make_unique<PanelWindow>(ru("Эффекты — Sound"));
+        effectsWindow->setLookAndFeel(&theme);
+        auto panel = std::make_unique<EffectsPanel>();
+        panel->set(processing.effects);
+        panel->onChange = [this](const Effects& value)
+        {
+            processing.effects = value;
+            syncProcessing();
+        };
+        effectsWindow->setContentOwned(panel.release(), true);
+        effectsWindow->centreAroundComponent(this, effectsWindow->getWidth(), effectsWindow->getHeight());
+    }
+    effectsWindow->setVisible(true);
+    effectsWindow->toFront(true);
+}
+
+void Workspace::pointDialog(int index)
+{
+    if (index < 0 || index >= processing.eq.pointCount || juce::Component::getCurrentlyModalComponent())
+        return;
+    const auto point = processing.eq.points[index];
+    pointEditor = std::make_unique<juce::AlertWindow>(ru("Точка эквалайзера"),
+        ru("Укажи центральную частоту, усиление и добротность (Q)."), juce::MessageBoxIconType::NoIcon, this);
+    pointEditor->setLookAndFeel(&theme);
+    pointEditor->addTextEditor("hz", juce::String(point.hz, 1), ru("Частота, Гц"));
+    pointEditor->addTextEditor("db", juce::String(point.gain, 1), ru("Усиление, дБ"));
+    pointEditor->addTextEditor("q", juce::String(point.q, 2), ru("Добротность Q"));
+    pointEditor->addButton(ru("Применить"), 1, juce::KeyPress(juce::KeyPress::returnKey));
+    pointEditor->addButton(ru("Отмена"), 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    pointEditor->enterModalState(true, juce::ModalCallbackFunction::create(
+        [safe = juce::Component::SafePointer<Workspace>(this), index](int result)
+    {
+        if (safe == nullptr || result != 1 || index >= safe->processing.eq.pointCount)
+            return;
+        const auto readValue = [&safe](const char* key) -> std::optional<double>
+        {
+            const auto text = safe->pointEditor->getTextEditorContents(key).trim().replaceCharacter(',', '.');
+            if (!text.containsAnyOf("0123456789") || !text.containsOnly("0123456789.-")
+                || text.indexOfChar('.') != text.lastIndexOfChar('.') || text.lastIndexOfChar('-') > 0)
+                return {};
+            return text.getDoubleValue();
+        };
+        const auto hz = readValue("hz");
+        const auto db = readValue("db");
+        const auto q = readValue("q");
+        if (!hz || !db || !q || *hz < 20.0 || *hz > 20000.0 || *db < -60.0 || *db > 12.0 || *q < 0.5 || *q > 40.0)
+        {
+            safe->report(ru("Диапазоны: 20–20 000 Гц, −60…+12 дБ, Q от 0,5 до 40"));
+            return;
+        }
+        safe->processing.eq.points[index] = {*hz, static_cast<float>(*db), static_cast<float>(*q)};
+        safe->syncProcessing();
+    }));
+}
+
+void Workspace::switchSlot(int slot)
+{
+    if (slot == activeSlot) return;
+    const auto bypass = processing.bypass;
+    std::swap(processing, otherSlot);
+    processing.bypass = bypass;
+    selectedZones.reset();
+    activeSlot = slot;
+    slotA.setToggleState(slot == 0, juce::dontSendNotification);
+    slotB.setToggleState(slot == 1, juce::dontSendNotification);
+    if (effectsWindow)
+        static_cast<EffectsPanel*>(effectsWindow->getContentComponent())->set(processing.effects);
+    if (source && engine.isPlaying() && !libraryPreview)
+    {
+        replayAfterEdit = true;
+        engine.stopPreview();
+    }
+    updateZone();
+    syncProcessing();
+}
+
+void Workspace::presetMenu()
+{
+    juce::PopupMenu menu;
+    menu.addItem(1, ru("Сохранить текущий пресет…"));
+    menu.addItem(2, ru("Загрузить пресет…"));
+    menu.addSeparator();
+    menu.addItem(3, activeSlot == 0 ? ru("Копировать A в B") : ru("Копировать B в A"));
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&presetButton),
+        [safe = juce::Component::SafePointer<Workspace>(this)](int id)
+    {
+        if (safe == nullptr || id == 0) return;
+        const auto folder = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
+        if (id == 1)
+        {
+            safe->chooseFile(true, ru("Сохранить пресет Sound"), folder.getChildFile("Sound.soundpreset"), "*.soundpreset",
+                [safe, current = safe->processing](const juce::File& path)
+                {
+                    if (safe != nullptr)
+                        safe->report(savePreset(current, path) ? ru("Пресет сохранён") : ru("Не удалось сохранить пресет"));
+                }, "soundpreset");
+        }
+        if (id == 2)
+        {
+            safe->chooseFile(false, ru("Загрузить пресет Sound"), folder, "*.soundpreset",
+                [safe](const juce::File& path)
+                {
+                    if (safe == nullptr) return;
+                    if (auto preset = loadPreset(path))
+                    {
+                        preset->bypass = safe->processing.bypass;
+                        safe->processing = *preset;
+                        safe->selectedZones.reset();
+                        if (safe->effectsWindow)
+                            static_cast<EffectsPanel*>(safe->effectsWindow->getContentComponent())->set(preset->effects);
+                        safe->updateZone();
+                        safe->syncProcessing();
+                        safe->report(ru("Пресет загружен: ") + path.getFileNameWithoutExtension());
+                    }
+                    else
+                    {
+                        safe->report(ru("Не удалось прочитать пресет Sound"));
+                    }
+                });
+        }
+        if (id == 3)
+        {
+            safe->otherSlot = safe->processing;
+            safe->report(ru("Настройки скопированы в другой слот"));
+        }
+    });
+}
+
+void Workspace::pitchDialog()
+{
+    if (busy || juce::Component::getCurrentlyModalComponent() != nullptr || !freezeCapture())
+        return;
+
+    if (!pitchWindow)
+    {
+        pitchWindow = std::make_unique<PanelWindow>(ru("Тон и форманты"));
+        pitchWindow->setLookAndFeel(&theme);
+        auto panel = std::make_unique<PitchPanel>();
+        panel->onApply = [this](float pitch, float formants)
+        {
+            pitchWindow->closeButtonPressed();
+            if ((pitch == 0.0f && formants == 0.0f) || busy || !source) return;
+            engine.stopPreview();
+            replayAfterEdit = false;
+            report(ru("Обработка тона и формант…"));
+            runJob([this, clip = source, pitch, formants, settings = processing, request = ++sourceRequest, version = timelineVersion]() -> Task
+            {
+                auto shifted = transposeClip(*clip, pitch, formants);
+                auto timeline = shifted ? buildTimeline(*shifted, settings) : Timeline{};
+                return [this, shifted = std::move(shifted), timeline = std::move(timeline), request, version]() mutable
+                {
+                    if (request != sourceRequest) return;
+                    if (version != timelineVersion) viewDeadline = juce::Time::currentTimeMillis();
+                    ++timelineVersion;
+                    if (!shifted)
+                    {
+                        report(ru("Не удалось изменить тон и форманты"));
+                        return;
+                    }
+                    source = std::move(shifted);
+                    frozen = true;
+                    sourceLabel.setText(source->name + ru(" · тон"), juce::dontSendNotification);
+                    plots.clearSelection();
+                    plots.setWaveformSource(source);
+                    plots.setTimeline(std::move(timeline));
+                    report(ru("Тон и форманты изменены. Воспроизведите или экспортируйте результат."));
+                };
+            });
+        };
+        pitchWindow->setContentOwned(panel.release(), true);
+    }
+    pitchWindow->centreAroundComponent(this, pitchWindow->getWidth(), pitchWindow->getHeight());
+    pitchWindow->setVisible(true);
+    pitchWindow->enterModalState(true);
+}
+
 void Workspace::toggleMonitor()
 {
     if (engine.inputChannels() == 0 || engine.outputChannels() == 0)
@@ -668,10 +996,10 @@ void Workspace::toggleRecord()
                });
 }
 
-void Workspace::syncEq()
+void Workspace::syncProcessing()
 {
-    plots.setEq(eq, activeZone);
-    eqDirty = true;
+    plots.setProcessing(processing, selectedZones);
+    processingDirty = true;
     if (source && !source->processed)
     {
         ++timelineVersion;
@@ -681,19 +1009,29 @@ void Workspace::syncEq()
 
 void Workspace::updateZone()
 {
+    const auto& eq = processing.eq;
+    const auto count = static_cast<int>(selectedZones.count());
+    auto first = -1;
+    auto allCut = count > 0;
     zoneList.clear(juce::dontSendNotification);
     for (int i = 0; i < eq.count; ++i)
-        zoneList.addItem(frequencyText(eq.zones[i].low) + "  -  " + frequencyText(eq.zones[i].high), i + 1);
-    zoneList.setSelectedId(activeZone + 1, juce::dontSendNotification);
-    const auto selected = activeZone >= 0;
-    const auto isCut = selected && eq.zones[activeZone].cut;
-    gain.setEnabled(selected && !isCut);
-    gain.setValue(selected ? eq.zones[activeZone].gain : 0.0, juce::dontSendNotification);
-    if (selected) cut.setEnabled(true);
-    cut.setToggleState(isCut, juce::dontSendNotification);
-    cut.setEnabled(selected);
-    removeZone.setEnabled(selected);
-    plots.setEq(eq, activeZone);
+    {
+        zoneList.addItem(frequencyText(eq.zones[i].low) + ru(" – ") + frequencyText(eq.zones[i].high), i + 1);
+        if (!selectedZones.test(i)) continue;
+        if (first < 0) first = i;
+        allCut = allCut && eq.zones[i].cut;
+    }
+    zoneList.setTextWhenNothingSelected(count > 1 ? ru("Выбрано: ") + juce::String(count) : ru("Выберите зону"));
+    zoneList.setSelectedId(count == 1 ? first + 1 : 0, juce::dontSendNotification);
+    gain.setEnabled(first >= 0 && !allCut);
+    gain.setValue(first >= 0 ? eq.zones[first].gain : 0.0, juce::dontSendNotification);
+    if (first >= 0) cut.setEnabled(true);
+    cut.setToggleState(allCut, juce::dontSendNotification);
+    cut.setEnabled(first >= 0);
+    allZones.setEnabled(eq.count > 0);
+    removeZone.setEnabled(first >= 0);
+    removeZone.setButtonText(count > 1 ? ru("Удалить зоны") : ru("Удалить зону"));
+    plots.setProcessing(processing, selectedZones);
 }
 
 void Workspace::chooseTool(Plots::Tool tool)
@@ -701,6 +1039,7 @@ void Workspace::chooseTool(Plots::Tool tool)
     regions.setToggleState(tool == Plots::Tool::region, juce::dontSendNotification);
     bands.setToggleState(tool == Plots::Tool::band, juce::dontSendNotification);
     draw.setToggleState(tool == Plots::Tool::draw, juce::dontSendNotification);
+    pointTool.setToggleState(tool == Plots::Tool::point, juce::dontSendNotification);
     plots.setTool(tool);
 }
 
@@ -709,7 +1048,7 @@ void Workspace::refreshTimeline()
     viewDeadline = 0;
     if (!source || source->processed)
         return;
-    runJob([this, clip = source, settings = eq, version = timelineVersion]() -> Task
+    runJob([this, clip = source, settings = processing, version = timelineVersion]() -> Task
     {
         auto timeline = buildTimeline(*clip, settings);
         return [this, version, timeline = std::move(timeline)]() mutable
@@ -729,20 +1068,23 @@ void Workspace::openFile()
        {
            engine.stopPreview();
            report(ru("Открывается ") + file.getFileName());
-           runJob([this, file, settings = eq, version = ++timelineVersion]() -> Task
+           runJob([this, file, settings = processing, request = ++sourceRequest, version = timelineVersion]() -> Task
            {
                auto clip = readClip(file);
                auto timeline = clip ? buildTimeline(*clip, settings) : Timeline{};
-               return [this, clip = std::move(clip), timeline = std::move(timeline), version]() mutable
+               return [this, clip = std::move(clip), timeline = std::move(timeline), request, version]() mutable
                {
-                   if (version != timelineVersion)
+                   if (request != sourceRequest)
                        return;
+                   if (version != timelineVersion) viewDeadline = juce::Time::currentTimeMillis();
+                   ++timelineVersion;
                    if (!clip)
                    {
                        report(ru("Не удалось открыть файл. Выберите WAV, AIFF, FLAC или Ogg Vorbis (моно или стерео)."));
                        return;
                    }
                    source = std::move(clip);
+                   plots.setWaveformSource(source);
                    frozen = false;
                    sourceLabel.setText(source->name, juce::dontSendNotification);
                    plots.clearSelection();
@@ -756,9 +1098,12 @@ void Workspace::openFile()
 void Workspace::goLive()
 {
     ++timelineVersion;
+    ++sourceRequest;
     ++previewRequest;
     engine.stopPreview();
     source.reset();
+    replayAfterEdit = false;
+    plots.setWaveformSource({});
     frozen = false;
     plots.clearSelection();
     sourceLabel.setText(ru("Живой вход"), juce::dontSendNotification);
@@ -780,6 +1125,8 @@ bool Workspace::freezeCapture()
     }
     ++timelineVersion;
     source = std::move(capture.clip);
+    plots.setWaveformSource(source);
+    viewDeadline = juce::Time::currentTimeMillis() + 220;
     frozen = true;
     plots.setTimeline(std::move(capture.timeline));
     sourceLabel.setText(ru("Снимок входа"), juce::dontSendNotification);
@@ -787,17 +1134,23 @@ bool Workspace::freezeCapture()
     return true;
 }
 
-void Workspace::createSample()
+std::pair<int, int> Workspace::selectionFrames() const
 {
-    if (busy || !freezeCapture())
-        return;
     const auto [left, right] = plots.range();
     const auto frames = source->audio.getNumSamples();
     const auto first = static_cast<int>(std::floor(left * frames));
     const auto end = static_cast<int>(std::ceil(right * frames));
+    return snap.getToggleState() ? snapSelection(*source, first, end) : std::pair{first, end};
+}
+
+void Workspace::createSample()
+{
+    if (busy || !freezeCapture())
+        return;
+    const auto [first, end] = selectionFrames();
     const SampleOptions options{trim.getToggleState(), normalize.getToggleState(), fade.getToggleState()};
     report(ru("Создание семпла"));
-    runJob([this, clip = source, first, end, settings = eq, options, folder = libraryPath]() -> Task
+    runJob([this, clip = source, first, end, settings = processing, options, folder = libraryPath]() -> Task
     {
         auto result = makeSample(*clip, first, end, settings, options);
         const auto file = folder.getNonexistentChildFile(juce::File::createLegalFileName(clip->name) + ru(" — Семпл"), ".wav");
@@ -817,6 +1170,7 @@ void Workspace::createSample()
 
 void Workspace::previewSource()
 {
+    replayAfterEdit = false;
     if (engine.isPlaying())
     {
         engine.stopPreview();
@@ -824,11 +1178,11 @@ void Workspace::previewSource()
     }
     if (busy || engine.outputChannels() == 0 || !freezeCapture())
         return;
-    const auto [left, right] = plots.range();
-    const auto frames = source->audio.getNumSamples();
-    const auto first = static_cast<int>(std::floor(left * frames));
-    const auto end = static_cast<int>(std::ceil(right * frames));
-    runJob([this, clip = source, first, end, left, right, settings = eq,
+    const auto [first, end] = selectionFrames();
+    const auto frames = static_cast<double>(source->audio.getNumSamples());
+    const auto left = first / frames;
+    const auto right = end / frames;
+    runJob([this, clip = source, first, end, left, right, settings = processing,
             rate = engine.sampleRate(), request = ++previewRequest]() -> Task
     {
         const auto region = makeSample(*clip, first, end, settings, {});
@@ -892,16 +1246,14 @@ void Workspace::exportAudio(bool fromLibrary)
     auto folder = juce::File::getSpecialLocation(juce::File::userMusicDirectory);
     if (!folder.isDirectory())
         folder = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
-    const auto [left, right] = plots.range();
+    const auto [first, end] = fromLibrary ? std::pair{0, 0} : selectionFrames();
     chooseFile(true, ru("Экспорт WAV"), folder.getChildFile(juce::File::createLegalFileName(stem) + ".wav"), "*.wav",
-       [this, file, clip = fromLibrary ? ClipPtr{} : source, left, right, settings = eq](const juce::File& target)
+       [this, file, clip = fromLibrary ? ClipPtr{} : source, first, end, settings = processing](const juce::File& target)
        {
            report(ru("Экспорт в ") + target.getFileName());
-           runJob([this, file, clip, target, left, right, settings, bits = bitDepth.getSelectedId()]() -> Task
+           runJob([this, file, clip, target, first, end, settings, bits = bitDepth.getSelectedId()]() -> Task
            {
-               auto result = clip ? makeSample(*clip,
-                      static_cast<int>(std::floor(left * clip->audio.getNumSamples())),
-                      static_cast<int>(std::ceil(right * clip->audio.getNumSamples())), settings, {}) : readClip(file);
+               auto result = clip ? makeSample(*clip, first, end, settings, {}) : readClip(file);
                const auto ok = result && saveClip(*result, target, bits);
                return [this, ok, target]
                {
@@ -911,29 +1263,62 @@ void Workspace::exportAudio(bool fromLibrary)
        });
 }
 
-void Workspace::chooseFile(bool save, juce::String title, juce::File start, juce::String wildcard, FileAction action)
+void Workspace::exportBatch()
+{
+    if (busy) return;
+
+    juce::Array<juce::File> selected;
+    for (int i = 0; i < library.getNumSelectedRows(); ++i)
+    {
+        const auto row = library.getSelectedRow(i);
+        if (row >= 0 && row < libraryFiles.size()) selected.add(libraryFiles[row]);
+    }
+    if (selected.isEmpty()) return;
+    chooseFile(false, ru("Папка пакетного экспорта"),
+               juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), "*",
+               [this, selected](const juce::File& folder)
+    {
+        runJob([this, selected, folder, bits = bitDepth.getSelectedId()]() -> Task
+        {
+            int saved = 0;
+            for (const auto& file : selected)
+            {
+                const auto clip = readClip(file);
+                const auto out = folder.getNonexistentChildFile(file.getFileNameWithoutExtension(), ".wav");
+                if (clip && saveClip(*clip, out, bits)) ++saved;
+            }
+            return [this, saved, total = selected.size()]
+            {
+                report(ru("Экспортировано семплов: ") + juce::String(saved) + " / " + juce::String(total));
+            };
+        });
+    }, {}, true);
+}
+
+void Workspace::chooseFile(bool save, juce::String title, juce::File start, juce::String wildcard,
+                           FileAction action, juce::String extension, bool directory)
 {
     if (chooser != nullptr)
         return;
     chooser = std::make_unique<juce::FileChooser>(title, start, wildcard, false, false, this);
-    const auto mode = juce::FileBrowserComponent::canSelectFiles
+    const auto mode = (directory ? juce::FileBrowserComponent::canSelectDirectories : juce::FileBrowserComponent::canSelectFiles)
                    | (save ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting
                            : juce::FileBrowserComponent::openMode);
     juce::Component::SafePointer<Workspace> safe(this);
-    chooser->launchAsync(mode, [safe, action = std::move(action), save](const juce::FileChooser& picker)
+    chooser->launchAsync(mode, [safe, action = std::move(action), save, extension](const juce::FileChooser& picker)
     {
         const auto result = picker.getResult();
-        juce::MessageManager::callAsync([safe, result, action, save]
+        juce::MessageManager::callAsync([safe, result, action, save, extension]
         {
             if (safe == nullptr)
                 return;
             safe->chooser.reset();
             if (result != juce::File{})
             {
-                const auto target = save ? result.withFileExtension("wav") : result;
+                const auto target = save ? result.withFileExtension(extension) : result;
                 if (save && target != result && target.exists())
                 {
-                    safe->report(ru("Этот WAV уже существует. Выберите его явно, чтобы заменить."));
+                    safe->report(ru("Файл уже существует. Выберите его явно, чтобы заменить."));
                     return;
                 }
                 action(target);

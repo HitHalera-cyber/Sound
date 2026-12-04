@@ -34,10 +34,35 @@ int main()
         for (int i = 0; i < 8192; ++i)
             expect(std::isfinite(bank.process(0, i == 0 ? 1.0f : 0.0f)), "IIR impulse must stay finite");
 
+        eq.count = 2;
+        eq.zones[0] = {65.0, 100.0, 0.0f, true};
+        eq.zones[1] = {2600.0, 2800.0, 0.0f, true};
+        eq.pointCount = 1;
+        eq.points[0] = {1000.0, 6.0f, 20.0f};
+        design = designFilters(eq, rate, 30.0);
+        expect(design.response(90.0, rate) < 0.00101, "First selected band must cut");
+        expect(design.response(2700.0, rate) < 0.00101, "Second selected band must cut in the same graph");
+        expect(design.response(1000.0, rate) > 1.94 && design.response(1000.0, rate) < 2.04,
+               "An exact EQ point must boost its centre");
+        expect(design.response(500.0, rate) < 1.01, "A narrow point leaves a distant frequency at unity");
+        expect(design.response(5.0, rate) < 0.031, "High-pass must remove subsonic content");
+
+        eq.count = 1;
         eq.zones[0] = {minimumHz, maximumHz(rate), 0.0f, true};
         bank.reset(designFilters(eq, rate));
         expect(bank.process(0, 1.0f) == 0.0f, "A full-range cut must mute");
     }
+
+    Eq full;
+    full.count = maxZones;
+    full.pointCount = maxEqPoints;
+    full.curve.fill(0.5f);
+    for (int i = 0; i < maxZones; ++i)
+        full.zones[i] = {35.0 + i * 95.0, 40.0 + i * 95.0, 0.0f, true};
+    for (int i = 0; i < maxEqPoints; ++i)
+        full.points[i] = {2000.0 + 100.0 * i, 1.0f, 4.0f};
+    const auto fullDesign = designFilters(full, 48000.0, 50.0);
+    expect(fullDesign.count == maxSections, "All zones, points, curve bands and high-pass fit in the DSP bank");
 
     Ring<int, 4> ring;
     expect(ring.write(6, [](int& value, auto i) { value = static_cast<int>(i); }) == 4,

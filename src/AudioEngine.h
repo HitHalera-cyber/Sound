@@ -33,7 +33,8 @@ public:
         monitorLevel.store(juce::Decibels::decibelsToGain(decibels, -61.0f), std::memory_order_relaxed);
     }
     bool monitorIsQuiet() const { return quiet.load(); }
-    bool setEq(const Eq& eq);
+    bool setProcessing(const Processing& processing);
+    void setLoop(bool enabled) { previewLoop.store(enabled); }
     unsigned deviceVersion() const { return version.load(); }
     bool play(std::unique_ptr<Clip> clip);
     void stopPreview() { previewStop.store(true); }
@@ -49,7 +50,7 @@ public:
     unsigned droppedFrames() const { return dropped.load(std::memory_order_relaxed); }
 
 private:
-    struct EqCommand { FilterDesign design; int rate{}; };
+    struct EqCommand { FilterDesign design; Effects effects; bool bypass{}; int rate{}; };
     struct Recording
     {
         std::unique_ptr<juce::TemporaryFile> file;
@@ -75,7 +76,7 @@ private:
     Ring<Frame, 65536> captured;
     Ring<EqCommand, 16> commands;
     std::atomic<int> rate{}, inputs{}, outputs{}, progress{};
-    std::atomic<bool> monitoring{}, quiet{true}, previewStop{}, recordingActive{};
+    std::atomic<bool> monitoring{}, quiet{true}, previewStop{}, previewLoop{}, recordingActive{};
     std::atomic<unsigned> dropped{}, version{};
     std::atomic<float> monitorLevel{juce::Decibels::decibelsToGain(defaultMonitoringDb)};
     static_assert(std::atomic<float>::is_always_lock_free);
@@ -92,6 +93,8 @@ private:
     int runningRate{}, activeBank{}, transition{}, warmFrames{}, fadeFrames{}, previewFrame{};
     float monitorGain{}, previewGain{};
     std::array<FilterBank, 2> banks;
+    FilterDesign currentDesign;
+    EffectsProcessor effects;
     std::array<Frame, 256> block{};
 
     // Capture worker state, also read under captureMutex by the GUI.

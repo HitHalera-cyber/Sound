@@ -33,7 +33,37 @@ ClipPtr readClip(const juce::File& file)
     return clip;
 }
 
-ClipPtr makeSample(const Clip& source, int first, int end, const Eq& eq, SampleOptions options)
+std::pair<int, int> snapSelection(const Clip& source, int first, int end)
+{
+    const auto frames = source.audio.getNumSamples();
+    if (frames < 2)
+        return {first, end};
+    const auto window = std::min(static_cast<int>(source.rate * 0.006), (end - first) / 3);
+    const auto snap = [&](int index)
+    {
+        if (index == 0 || index == frames)
+            return index;
+        auto best = index;
+        auto bestScore = std::numeric_limits<float>::max();
+        const auto* left = source.audio.getReadPointer(0);
+        const auto* right = source.audio.getReadPointer(source.audio.getNumChannels() - 1);
+        for (int i = std::max(1, index - window); i <= std::min(frames - 1, index + window); ++i)
+        {
+            if ((left[i - 1] < 0.0f) == (left[i] < 0.0f) && left[i] != 0.0f)
+                continue;
+            const auto score = std::abs(left[i]) + std::abs(right[i]) + 0.00015f * std::abs(i - index);
+            if (score < bestScore)
+            {
+                best = i;
+                bestScore = score;
+            }
+        }
+        return best;
+    };
+    return {snap(first), snap(end)};
+}
+
+ClipPtr makeSample(const Clip& source, int first, int end, const Processing& processing, SampleOptions options)
 {
     const auto length = source.audio.getNumSamples();
     first = std::clamp(first, 0, length);
@@ -56,18 +86,22 @@ ClipPtr makeSample(const Clip& source, int first, int end, const Eq& eq, SampleO
     else
     {
         juce::ScopedNoDenormals noDenormals;
-        FilterBank bank;
-        bank.reset(designFilters(eq, source.rate));
-        // Give the minimum-phase filters context before the edit boundary.
-        const auto preroll = std::max(0, first - static_cast<int>(source.rate));
-        for (int channel = 0; channel < channels; ++channel)
+        OfflineProcessor processor(processing, source.rate);
+        const auto preroll = std::max(0, first - static_cast<int>(source.rate * 2.0));
+        const auto* inL = source.audio.getReadPointer(0);
+        const auto* inR = source.audio.getReadPointer(channels - 1);
+        auto* outL = clip->audio.getWritePointer(0);
+        auto* outR = channels > 1 ? clip->audio.getWritePointer(1) : nullptr;
+        for (int frame = preroll; frame < end; ++frame)
         {
-            const auto* in = source.audio.getReadPointer(channel);
-            auto* out = clip->audio.getWritePointer(channel);
-            for (int i = preroll; i < first; ++i)
-                bank.process(channel, in[i]);
-            for (int i = first; i < end; ++i)
-                out[i - first] = bank.process(channel, in[i]);
+            auto left = inL[frame];
+            auto right = inR[frame];
+            processor.process(left, right);
+            if (frame >= first)
+            {
+                outL[frame - first] = left;
+                if (outR != nullptr) outR[frame - first] = right;
+            }
         }
     }
 

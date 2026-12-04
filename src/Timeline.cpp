@@ -52,7 +52,7 @@ void Spectrum::render(Column& column, double rate)
     }
 }
 
-Timeline buildTimeline(const Clip& clip, const Eq& eq)
+Timeline buildTimeline(const Clip& clip, const Processing& processing)
 {
     Timeline view;
     view.rate = clip.rate;
@@ -64,9 +64,8 @@ Timeline buildTimeline(const Clip& clip, const Eq& eq)
     const auto count = std::min({frames, historyColumns, std::max(1, static_cast<int>(std::ceil(view.seconds / columnSeconds)))});
     view.columns.resize(static_cast<std::size_t>(count));
     Spectrum spectrum;
-    FilterBank bank;
     juce::ScopedNoDenormals noDenormals;
-    bank.reset(clip.processed ? FilterDesign{} : designFilters(eq, clip.rate));
+    OfflineProcessor processor(clip.processed ? Processing{} : processing, clip.rate);
     const auto* left = clip.audio.getReadPointer(0);
     const auto* right = clip.audio.getReadPointer(clip.audio.getNumChannels() - 1);
     auto first = 0;
@@ -76,8 +75,9 @@ Timeline buildTimeline(const Clip& clip, const Eq& eq)
         auto& column = view.columns[static_cast<std::size_t>(x)];
         for (; first < end; ++first)
         {
-            const auto l = bank.process(0, left[first]);
-            const auto r = bank.process(1, right[first]);
+            auto l = left[first];
+            auto r = right[first];
+            if (!clip.processed) processor.process(l, r);
             column.low = std::min({column.low, l, r});
             column.high = std::max({column.high, l, r});
             spectrum.push(l, r);

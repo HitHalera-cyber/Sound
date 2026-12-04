@@ -40,6 +40,8 @@ void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
     warmFrames = std::max(1, runningRate / 200);
     fadeFrames = std::max(1, runningRate / 80);
     for (auto& bank : banks) bank.reset();
+    currentDesign = {};
+    effects.prepare(runningRate);
     version.fetch_add(1);
 }
 
@@ -52,13 +54,13 @@ void AudioEngine::audioDeviceStopped()
     quiet.store(true);
 }
 
-bool AudioEngine::setEq(const Eq& eq)
+bool AudioEngine::setProcessing(const Processing& processing)
 {
     const auto currentRate = sampleRate();
     if (currentRate > 0)
     {
-        const auto design = designFilters(eq, currentRate);
-        return commands.write(1, [&](EqCommand& command, auto) { command = {design, currentRate}; }) == 1;
+        const auto design = processing.design(currentRate);
+        return commands.write(1, [&](EqCommand& command, auto) { command = {design, processing.effects, processing.bypass, currentRate}; }) == 1;
     }
     return false;
 }
@@ -89,8 +91,13 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* in, int i
         });
         if (newest.rate != 0)
         {
-            banks[1 - activeBank].reset(newest.design);
-            transition = warmFrames + fadeFrames;
+            effects.set(newest.effects, newest.bypass);
+            if (newest.design != currentDesign)
+            {
+                currentDesign = newest.design;
+                banks[1 - activeBank].reset(currentDesign);
+                transition = warmFrames + fadeFrames;
+            }
         }
     }
 
@@ -98,6 +105,7 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* in, int i
     const auto audition = take != nullptr && take->rate == runningRate;
     const auto takeLength = audition ? take->audio.getNumSamples() : 0;
     const auto stop = previewStop.load(std::memory_order_relaxed);
+    const auto loop = previewLoop.load(std::memory_order_relaxed) && !stop;
     const auto target = monitoring.load(std::memory_order_relaxed)
         ? monitorLevel.load(std::memory_order_relaxed) : 0.0f;
     const auto step = 1.0f / static_cast<float>(warmFrames);
@@ -126,18 +134,23 @@ void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* in, int i
                     activeBank = 1 - activeBank;
             }
 
-            block[static_cast<std::size_t>(frame)] = {frameIndex + frame, l, r, runningRate};
+            effects.process(left, right, l, r);
+            block[static_cast<std::size_t>(frame)] = {frameIndex + frame, l, r, left, right, runningRate};
             monitorGain += std::clamp(target - monitorGain, -step, step);
             l *= monitorGain;
             r *= monitorGain;
 
             if (audition && previewFrame < takeLength)
             {
-                const auto envelope = stop ? 0.0f : std::min(1.0f, (takeLength - 1 - previewFrame) * step);
+                const auto ramp = loop ? std::max(1, std::min(takeLength / 4, runningRate / 400)) : warmFrames;
+                const auto edge = std::min(previewFrame, takeLength - 1 - previewFrame);
+                const auto envelope = stop ? 0.0f : std::min(1.0f, static_cast<float>(edge) / ramp);
                 previewGain += std::clamp(envelope - previewGain, -step, step);
                 l += take->audio.getSample(0, previewFrame) * previewGain;
                 r += take->audio.getSample(take->audio.getNumChannels() - 1, previewFrame) * previewGain;
                 ++previewFrame;
+                if (loop && previewFrame == takeLength)
+                    previewFrame = 0;
             }
 
             for (int channel = 0; channel < outCount; ++channel)
@@ -270,7 +283,7 @@ CaptureView AudioEngine::freeze()
         auto clip = std::make_shared<Clip>();
         clip->rate = result.timeline.rate;
         clip->name = ru("Снимок входа");
-        clip->processed = true;
+        clip->processed = false;
         clip->audio.setSize(channelCount, length);
         const auto start = historyEnd - length;
         auto* left = clip->audio.getWritePointer(0);
@@ -278,8 +291,8 @@ CaptureView AudioEngine::freeze()
         for (int frame = 0; frame < length; ++frame)
         {
             const auto& item = history[static_cast<std::size_t>((start + frame) % static_cast<std::int64_t>(history.size()))];
-            left[frame] = item.left;
-            right[frame] = item.right;
+            left[frame] = item.rawLeft;
+            right[frame] = item.rawRight;
         }
         result.clip = std::move(clip);
     }

@@ -9,7 +9,8 @@
 namespace sound
 {
 constexpr int channelCount = 2;
-constexpr int maxZones = 8;
+constexpr int maxZones = 12;
+constexpr int maxEqPoints = 16;
 constexpr int curvePoints = 27;
 constexpr double minimumHz = 20.0;
 constexpr double pi = std::numbers::pi_v<double>;
@@ -23,23 +24,36 @@ struct Zone
     bool cut{};
 };
 
+struct EqPoint
+{
+    double hz{};
+    float gain{};
+    float q{8.0f};
+};
+
 struct Eq
 {
     std::array<Zone, maxZones> zones{};
     std::array<float, curvePoints> curve{};
     int count{};
+    std::array<EqPoint, maxEqPoints> points{};
+    int pointCount{};
 };
+
+constexpr int maxSections = maxZones * 6 + curvePoints + maxEqPoints + 1;
 
 struct Biquad
 {
     double b0{1}, b1{}, b2{}, a1{}, a2{};
+    bool operator==(const Biquad&) const = default;
 };
 
 struct FilterDesign
 {
-    std::array<Biquad, maxZones * 6 + curvePoints> sections{};
+    std::array<Biquad, maxSections> sections{};
     int count{};
     double gain{1.0};
+    bool operator==(const FilterDesign&) const = default;
 
     double response(double hz, double rate) const
     {
@@ -101,13 +115,22 @@ inline void addBandStop(FilterDesign& design, double low, double high)
     }
 }
 
-inline FilterDesign designFilters(const Eq& eq, double rate)
+inline FilterDesign designFilters(const Eq& eq, double rate, double highPass = 0.0)
 {
     FilterDesign design;
     if (rate < 1000.0)
         return design;
 
     const auto maxHz = maximumHz(rate);
+    if (highPass > 0.0)
+    {
+        const auto angle = 2.0 * pi * std::clamp(highPass, minimumHz, maxHz) / rate;
+        const auto alpha = std::sin(angle) / std::sqrt(2.0);
+        const auto a0 = 1.0 + alpha;
+        const auto cosAngle = std::cos(angle);
+        const auto edge = (1.0 + cosAngle) / (2.0 * a0);
+        design.sections[design.count++] = {edge, -2.0 * edge, edge, -2.0 * cosAngle / a0, (1.0 - alpha) / a0};
+    }
     for (int index = 0; index < eq.count; ++index)
     {
         const auto& zone = eq.zones[index];
@@ -137,6 +160,12 @@ inline FilterDesign designFilters(const Eq& eq, double rate)
 
     for (int index = 0; index < curvePoints; ++index)
         addPeak(design, rate, curveFrequency(index), 4.0, eq.curve[index]);
+
+    for (int index = 0; index < eq.pointCount; ++index)
+    {
+        const auto point = eq.points[index];
+        addPeak(design, rate, point.hz, point.q, point.gain);
+    }
 
     return design;
 }
@@ -168,6 +197,6 @@ public:
 private:
     struct State { double first{}, second{}; };
     FilterDesign coefficients;
-    std::array<std::array<State, maxZones * 6 + curvePoints>, channelCount> state{};
+    std::array<std::array<State, maxSections>, channelCount> state{};
 };
 }

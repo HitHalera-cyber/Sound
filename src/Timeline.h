@@ -29,7 +29,7 @@ struct Timeline
 struct Frame
 {
     std::int64_t index{};
-    float left{}, right{};
+    float left{}, right{}, rawLeft{}, rawRight{};
     int rate{};
 };
 
@@ -49,6 +49,6 @@ private:
     int next{};
 };
 
-Timeline buildTimeline(const Clip& clip, const Eq& eq);
+Timeline buildTimeline(const Clip& clip, const Processing& processing);
 int frequencyBand(double hz, double rate);
 }

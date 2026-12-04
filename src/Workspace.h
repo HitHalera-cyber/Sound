@@ -3,6 +3,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "AudioEngine.h"
 #include "Russian.h"
+#include "EffectsPanel.h"
+#include <bitset>
 #include <functional>
 
 namespace sound
@@ -10,10 +12,12 @@ namespace sound
 class Plots final : public juce::Component
 {
 public:
-    enum class Tool { region, band, draw };
+    enum class Tool { region, band, draw, point };
 
     void setTimeline(Timeline);
-    void setEq(const Eq&, int selected);
+    void setProcessing(const Processing&, std::bitset<maxZones> selected);
+    void setWaveformSource(ClipPtr clip);
+    void toggleZoom();
     void setTool(Tool mode);
     void setLogarithmic(bool useLog);
     void clearSelection();
@@ -21,7 +25,10 @@ public:
     std::pair<double, double> range() const;
 
     std::function<bool()> beginRegion;
-    std::function<void(double, double)> addZone;
+    std::function<void(double, double, bool)> addZone;
+    std::function<void(int, bool)> selectZone;
+    std::function<int(int, EqPoint)> editPoint;
+    std::function<void(int)> removePoint, editPointDetails;
     std::function<void(int, int, float)> drawCurve;
 
     void paint(juce::Graphics&) override;
@@ -29,31 +36,41 @@ public:
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
+    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseDoubleClick(const juce::MouseEvent&) override;
 
 private:
-    enum class Gesture { none, time, horizontalBand, verticalBand, curve };
+    enum class Gesture { none, time, horizontalBand, verticalBand, curve, point };
 
     void updateImage();
+    void updateResponse();
     double frequency(double unit) const;
     float position(double hz) const;
     double unitX(juce::Point<float>, juce::Rectangle<int>) const;
     double unitY(juce::Point<float>) const;
+    double viewUnit(double time) const;
+    int pointAt(juce::Point<float>) const;
+    juce::Point<float> pointPosition(EqPoint) const;
+    float gainAt(juce::Point<float>) const;
     void updateGesture(juce::Point<float>);
     void paintFrequencyGrid(juce::Graphics&) const;
     void paintSelections(juce::Graphics&) const;
 
     Timeline timeline;
-    Eq eq;
+    Processing processing;
     FilterDesign design;
-    int selectedZone{-1}, previousPoint{-1};
+    ClipPtr waveformSource;
+    std::bitset<maxZones> selectedZones;
+    int previousPoint{-1}, draggedPoint{-1};
     float previousGain{};
     Tool tool{Tool::region};
     Gesture gesture{Gesture::none};
     bool logarithmic{true};
-    double timeStart{}, timeEnd{}, bandStart{}, bandEnd{}, playhead{-1};
+    double timeStart{}, timeEnd{}, viewStart{}, viewEnd{1.0}, bandStart{}, bandEnd{}, playhead{-1};
     juce::Rectangle<int> spectrumPanel, spectrogramPanel, wavePanel;
     juce::Rectangle<int> spectrumArea, spectrogramArea, waveArea;
     juce::Image spectrogramImage;
+    juce::Path response;
 };
 
 class Workspace final : public juce::Component, private juce::Timer, private juce::ListBoxModel
@@ -78,10 +95,17 @@ private:
     void updateBufferOptions();
     void openDeviceSettings();
     void openGuide();
+    void openEffects();
+    void pointDialog(int index);
+    void pitchDialog();
+    void presetMenu();
+    void switchSlot(int slot);
+    void exportBatch();
+    std::pair<int, int> selectionFrames() const;
     void applyBuffer(int size);
     void toggleMonitor();
     void toggleRecord();
-    void syncEq();
+    void syncProcessing();
     void updateZone();
     void chooseTool(Plots::Tool);
     void refreshTimeline();
@@ -92,7 +116,8 @@ private:
     void previewSource();
     void previewLibrary();
     void exportAudio(bool fromLibrary);
-    void chooseFile(bool save, juce::String title, juce::File start, juce::String wildcard, FileAction);
+    void chooseFile(bool save, juce::String title, juce::File start, juce::String wildcard,
+                    FileAction, juce::String extension = "wav", bool directory = false);
     void runJob(Job);
     void refreshLibrary(const juce::File& select = {});
     void report(juce::String message);
@@ -105,22 +130,24 @@ private:
     juce::LookAndFeel_V4 theme;
     AudioEngine engine;
     Plots plots;
-    Eq eq;
-    int activeZone{-1}, currentRate{}, pendingBuffer{};
+    Processing processing, otherSlot;
+    std::bitset<maxZones> selectedZones;
+    int activeSlot{}, currentRate{}, pendingBuffer{};
     unsigned seenDeviceVersion{};
-    bool monitoring{}, frozen{}, busy{}, eqDirty{true}, libraryPreview{};
+    bool monitoring{}, frozen{}, busy{}, replayAfterEdit{}, processingDirty{true}, libraryPreview{};
     double playStart{}, playEnd{1.0};
     unsigned previewRequest{};
     juce::int64 viewDeadline{};
     std::int64_t lastLiveFrame{-1};
-    unsigned timelineVersion{};
+    unsigned timelineVersion{}, sourceRequest{};
     juce::Rectangle<int> sidebar;
     ClipPtr source;
     juce::ThreadPool jobs{1};
     juce::File libraryPath;
     juce::Array<juce::File> libraryFiles;
     std::unique_ptr<juce::FileChooser> chooser;
-    std::unique_ptr<juce::DialogWindow> settingsWindow, guideWindow;
+    std::unique_ptr<juce::DialogWindow> settingsWindow, guideWindow, effectsWindow, pitchWindow;
+    std::unique_ptr<juce::AlertWindow> pointEditor;
     juce::TooltipWindow tooltips{this, 600};
 
     juce::TextButton live{ru("К входу")}, open{ru("Открыть")}, device{ru("Вход / выход")}, guide{ru("Справка")};
@@ -129,6 +156,11 @@ private:
     juce::TextButton removeZone{ru("Удалить зону")}, clearCurve{ru("Сброс кривой")}, create{ru("Создать семпл")};
     juce::TextButton playSample{ru("Слушать семпл")}, exportSample{ru("Экспорт WAV")};
     juce::ToggleButton cut{ru("Вырезать полосу")}, normalize{ru("Нормализация")}, trim{ru("Убрать тишину")}, fade{ru("Фейды 5 мс")};
+    juce::TextButton pointTool{ru("Точки ЭК")}, allZones{ru("Все зоны")};
+    juce::TextButton effectsButton{ru("Эффекты")}, presetButton{ru("Пресеты")}, dryButton{ru("Исходный")};
+    juce::TextButton slotA{"A"}, slotB{"B"}, pitchButton{ru("Тон и форманты")};
+    juce::TextButton zoomButton{ru("Масштаб")}, batchButton{ru("Пакетный экспорт")};
+    juce::ToggleButton loop{ru("Цикл")}, snap{ru("По нулю")};
     juce::ComboBox buffer, axis, zoneList, bitDepth;
     juce::Slider gain;
     juce::Label sourceLabel, deviceLabel, statusLabel, eqHeading, sampleHeading, libraryHeading;

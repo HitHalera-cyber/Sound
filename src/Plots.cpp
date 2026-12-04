@@ -29,18 +29,86 @@ juce::String frequencyText(double hz)
 
 void Plots::setTimeline(Timeline next)
 {
+    const auto changedRate = timeline.rate != next.rate;
     timeline = std::move(next);
-    design = designFilters(eq, timeline.rate);
+    if (changedRate) updateResponse();
     updateImage();
     repaint();
 }
 
-void Plots::setEq(const Eq& next, int selected)
+void Plots::setProcessing(const Processing& next, std::bitset<maxZones> selected)
 {
-    eq = next;
-    selectedZone = selected;
-    design = designFilters(eq, timeline.rate);
+    processing = next;
+    selectedZones = selected;
+    updateResponse();
+    if (draggedPoint >= processing.eq.pointCount)
+        draggedPoint = -1;
     repaint();
+}
+
+void Plots::setWaveformSource(ClipPtr clip)
+{
+    waveformSource = std::move(clip);
+    viewStart = 0.0;
+    viewEnd = 1.0;
+    repaint();
+}
+
+void Plots::toggleZoom()
+{
+    if (!waveformSource) return;
+    if (viewEnd - viewStart < 1.0)
+    {
+        viewStart = 0.0;
+        viewEnd = 1.0;
+    }
+    else
+    {
+        const auto [left, right] = range();
+        if (right - left < 1.0)
+        {
+            viewStart = std::max(0.0, left - (right - left) * 0.08);
+            viewEnd = std::min(1.0, right + (right - left) * 0.08);
+        }
+        else
+        {
+            viewStart = 0.25;
+            viewEnd = 0.75;
+        }
+    }
+    repaint();
+}
+
+double Plots::viewUnit(double time) const
+{
+    return (time - viewStart) / (viewEnd - viewStart);
+}
+
+juce::Point<float> Plots::pointPosition(EqPoint point) const
+{
+    return {spectrumArea.getX() + position(point.hz) * spectrumArea.getWidth(),
+            spectrumArea.getY() + (12.0f - point.gain) * spectrumArea.getHeight() / 72.0f};
+}
+
+int Plots::pointAt(juce::Point<float> at) const
+{
+    auto found = -1;
+    auto distance = 14.0f;
+    for (int i = 0; i < processing.eq.pointCount; ++i)
+    {
+        const auto d = pointPosition(processing.eq.points[i]).getDistanceFrom(at);
+        if (d < distance)
+        {
+            distance = d;
+            found = i;
+        }
+    }
+    return found;
+}
+
+float Plots::gainAt(juce::Point<float> at) const
+{
+    return std::clamp(12.0f - 72.0f * (at.y - spectrumArea.getY()) / spectrumArea.getHeight(), -60.0f, 12.0f);
 }
 
 void Plots::setTool(Tool mode)
@@ -54,6 +122,7 @@ void Plots::setTool(Tool mode)
 void Plots::setLogarithmic(bool useLog)
 {
     logarithmic = useLog;
+    updateResponse();
     updateImage();
     repaint();
 }
@@ -74,7 +143,7 @@ void Plots::setPlayhead(double unit)
 
 std::pair<double, double> Plots::range() const
 {
-    if (std::abs(timeStart - timeEnd) < 0.001)
+    if (std::abs(timeStart - timeEnd) < 0.00000001)
         return {0.0, 1.0};
     return std::minmax(timeStart, timeEnd);
 }
@@ -161,6 +230,23 @@ void Plots::resized()
     spectrumArea = inner(spectrumPanel);
     spectrogramArea = inner(spectrogramPanel);
     waveArea = inner(wavePanel);
+    updateResponse();
+}
+
+void Plots::updateResponse()
+{
+    design = processing.design(timeline.rate);
+    response.clear();
+        for (int step = 0; step <= 240; ++step)
+        {
+            const auto unit = step / 240.0;
+            const auto db = juce::Decibels::gainToDecibels(design.response(frequency(unit), timeline.rate), -60.0);
+            const auto positionY = static_cast<float>(std::clamp((12.0 - db) / 72.0, 0.0, 1.0));
+            const juce::Point<float> pt{spectrumArea.getX() + static_cast<float>(unit) * spectrumArea.getWidth(),
+                                       spectrumArea.getY() + positionY * spectrumArea.getHeight()};
+            if (step == 0) response.startNewSubPath(pt);
+            else response.lineTo(pt);
+        }
 }
 
 void Plots::paintFrequencyGrid(juce::Graphics& g) const
@@ -226,10 +312,11 @@ void Plots::paintSelections(juce::Graphics& g) const
         g.drawRect(horizontal);
     };
 
+    const auto& eq = processing.eq;
     for (int index = 0; index < eq.count; ++index)
     {
         const auto& zone = eq.zones[index];
-        drawBand(zone.low, zone.high, index == selectedZone ? lavender : quietInk);
+        drawBand(zone.low, zone.high, selectedZones.test(index) ? lavender : quietInk);
     }
     if (gesture == Gesture::horizontalBand || gesture == Gesture::verticalBand)
         drawBand(frequency(std::min(bandStart, bandEnd)), frequency(std::max(bandStart, bandEnd)), lavender);
@@ -238,18 +325,19 @@ void Plots::paintSelections(juce::Graphics& g) const
     {
         if (timeStart != timeEnd)
         {
-            const auto left = rect.getX() + static_cast<float>(std::min(timeStart, timeEnd)) * rect.getWidth();
-            const auto width = static_cast<float>(std::abs(timeStart - timeEnd)) * rect.getWidth();
+            const auto left = rect.getX() + static_cast<float>(std::clamp(viewUnit(std::min(timeStart, timeEnd)), 0.0, 1.0)) * rect.getWidth();
+            const auto right = rect.getX() + static_cast<float>(std::clamp(viewUnit(std::max(timeStart, timeEnd)), 0.0, 1.0)) * rect.getWidth();
+            const auto width = right - left;
             const juce::Rectangle<float> highlight(left, static_cast<float>(rect.getY()), width, static_cast<float>(rect.getHeight()));
             g.setColour(mint.withAlpha(0.18f));
             g.fillRect(highlight);
             g.setColour(mint);
             g.drawRect(highlight);
         }
-        if (playhead >= 0.0 && playhead <= 1.0)
+        if (playhead >= viewStart && playhead <= viewEnd)
         {
             g.setColour(ink);
-            g.drawVerticalLine(rect.getX() + juce::roundToInt(playhead * rect.getWidth()),
+            g.drawVerticalLine(rect.getX() + juce::roundToInt(viewUnit(playhead) * rect.getWidth()),
                                static_cast<float>(rect.getY()), static_cast<float>(rect.getBottom()));
         }
     }
@@ -258,7 +346,7 @@ void Plots::paintSelections(juce::Graphics& g) const
 void Plots::paint(juce::Graphics& g)
 {
     for (const auto& [bounds, name] : {std::pair{spectrumPanel, ru("Спектр")},
-                                      std::pair{spectrogramPanel, ru("Спектрограмма")}, std::pair{wavePanel, ru("Волновая форма")}})
+                                      std::pair{spectrogramPanel, ru("Спектрограмма")}, std::pair{wavePanel, viewEnd - viewStart < 1.0 ? ru("Исходная волна · масштаб") : ru("Волновая форма")}})
     {
         g.setColour(panel);
         g.fillRoundedRectangle(bounds.toFloat(), 9.0f);
@@ -275,7 +363,11 @@ void Plots::paint(juce::Graphics& g)
     if (spectrogramImage.isValid())
     {
         g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
-        g.drawImage(spectrogramImage, spectrogramArea.toFloat());
+        juce::Graphics::ScopedSaveState clip(g);
+        g.reduceClipRegion(spectrogramArea);
+        const auto width = static_cast<float>(spectrogramArea.getWidth() / (viewEnd - viewStart));
+        g.drawImage(spectrogramImage, {spectrogramArea.getX() - static_cast<float>(viewStart) * width,
+                    static_cast<float>(spectrogramArea.getY()), width, static_cast<float>(spectrogramArea.getHeight())});
     }
     paintFrequencyGrid(g);
 
@@ -314,28 +406,46 @@ void Plots::paint(juce::Graphics& g)
         g.setColour(mint);
         for (int x = 0; x < waveArea.getWidth(); ++x)
         {
-            const auto& column = timeline.columns[static_cast<std::size_t>(x * count / waveArea.getWidth())];
-            g.drawVerticalLine(waveArea.getX() + x, middle - std::min(1.0f, column.high) * amplitude,
-                                middle - std::max(-1.0f, column.low) * amplitude);
+            const auto t = std::lerp(viewStart, viewEnd, static_cast<double>(x) / waveArea.getWidth());
+            auto column = timeline.columns[static_cast<std::size_t>(std::min(count - 1, static_cast<int>(t * count)))];
+            if (waveformSource && viewEnd - viewStart < 1.0)
+            {
+                const auto frames = waveformSource->audio.getNumSamples();
+                const auto start = std::min(frames - 1, static_cast<int>(t * frames));
+                const auto end = std::min(frames, start + std::max(1, static_cast<int>(frames * (viewEnd - viewStart) / waveArea.getWidth())));
+                const auto* left = waveformSource->audio.getReadPointer(0);
+                const auto* right = waveformSource->audio.getReadPointer(waveformSource->audio.getNumChannels() - 1);
+                column.low = column.high = (left[start] + right[start]) * 0.5f;
+                for (int frame = start; frame < end; frame += std::max(1, (end - start) / 64))
+                {
+                    column.low = std::min({column.low, left[frame], right[frame]});
+                    column.high = std::max({column.high, left[frame], right[frame]});
+                }
+            }
+            const auto y = middle - std::min(1.0f, column.high) * amplitude;
+            g.drawVerticalLine(waveArea.getX() + x, y,
+                                std::max(y + 1.0f, middle - std::max(-1.0f, column.low) * amplitude));
         }
     }
 
     paintSelections(g);
-    if (eq.count != 0 || design.count != 0 || tool == Tool::draw)
+    if (processing.eq.count != 0 || design.count != 0 || tool == Tool::draw || tool == Tool::point)
     {
-        juce::Path response;
-        for (int step = 0; step <= 240; ++step)
-        {
-            const auto unit = step / 240.0;
-            const auto db = juce::Decibels::gainToDecibels(design.response(frequency(unit), timeline.rate), -60.0);
-            const auto positionY = static_cast<float>(std::clamp((12.0 - db) / 72.0, 0.0, 1.0));
-            const juce::Point<float> pt{spectrumArea.getX() + static_cast<float>(unit) * spectrumArea.getWidth(),
-                                       spectrumArea.getY() + positionY * spectrumArea.getHeight()};
-            if (step == 0) response.startNewSubPath(pt);
-            else response.lineTo(pt);
-        }
         g.setColour(lavender);
         g.strokePath(response, juce::PathStrokeType(1.6f));
+        for (int i = 0; i < processing.eq.pointCount; ++i)
+        {
+            const auto point = processing.eq.points[i];
+            if (point.hz > maximumHz(timeline.rate)) continue;
+            const auto center = pointPosition(point);
+            g.fillEllipse(center.x - 4.5f, center.y - 4.5f, 9.0f, 9.0f);
+        }
+        if (draggedPoint >= 0)
+        {
+            const auto point = processing.eq.points[draggedPoint];
+            g.drawText(frequencyText(point.hz) + "  " + juce::String(point.gain, 1) + ru(" дБ"),
+                       spectrumPanel.withHeight(32), juce::Justification::centred);
+        }
         g.setFont(font(10.5f));
         g.drawText(ru("ЭК  +12 / −60 дБ"), spectrumPanel.withHeight(32).withTrimmedLeft(94), juce::Justification::centredLeft);
     }
@@ -347,7 +457,7 @@ void Plots::paint(juce::Graphics& g)
         for (int tick = 0; tick <= 4; ++tick)
         {
             const auto centre = rect.getX() + rect.getWidth() * tick / 4;
-            g.drawText(juce::String(timeline.seconds * tick / 4.0, 2) + ru(" с"), centre - 25, rect.getBottom() + 3,
+            g.drawText(juce::String(timeline.seconds * std::lerp(viewStart, viewEnd, tick / 4.0), 2) + ru(" с"), centre - 25, rect.getBottom() + 3,
                        50, 16, juce::Justification::centred);
         }
     }
@@ -361,7 +471,7 @@ void Plots::mouseDown(const juce::MouseEvent& event)
         if (beginRegion && !beginRegion())
             return;
         gesture = Gesture::time;
-        timeStart = timeEnd = unitX(pt, waveArea);
+        timeStart = timeEnd = std::lerp(viewStart, viewEnd, unitX(pt, waveArea));
     }
     else if (tool == Tool::band && spectrumArea.contains(event.getPosition()))
     {
@@ -372,6 +482,19 @@ void Plots::mouseDown(const juce::MouseEvent& event)
     {
         gesture = Gesture::verticalBand;
         bandStart = bandEnd = unitY(pt);
+    }
+    else if (tool == Tool::point && spectrumArea.contains(event.getPosition()) && editPoint && event.getNumberOfClicks() == 1)
+    {
+        draggedPoint = pointAt(pt);
+        if (event.mods.isPopupMenu())
+        {
+            if (draggedPoint >= 0 && editPointDetails) editPointDetails(draggedPoint);
+            draggedPoint = -1;
+            return;
+        }
+        if (draggedPoint < 0)
+            draggedPoint = editPoint(-1, {frequency(unitX(pt, spectrumArea)), gainAt(pt), 8.0f});
+        if (draggedPoint >= 0) gesture = Gesture::point;
     }
     else if (tool == Tool::draw && spectrumArea.contains(event.getPosition()))
     {
@@ -386,7 +509,7 @@ void Plots::updateGesture(juce::Point<float> pt)
 {
     switch (gesture)
     {
-        case Gesture::time: timeEnd = unitX(pt, waveArea); break;
+        case Gesture::time: timeEnd = std::lerp(viewStart, viewEnd, unitX(pt, waveArea)); break;
         case Gesture::horizontalBand: bandEnd = unitX(pt, spectrumArea); break;
         case Gesture::verticalBand: bandEnd = unitY(pt); break;
         case Gesture::curve:
@@ -394,13 +517,22 @@ void Plots::updateGesture(juce::Point<float> pt)
             const auto hz = frequency(unitX(pt, spectrumArea));
             const auto point = std::clamp(juce::roundToInt(std::log(hz / minimumHz) / std::log(1000.0) * (curvePoints - 1)),
                                           0, curvePoints - 1);
-            const auto db = std::clamp(12.0f - 72.0f * (pt.y - spectrumArea.getY()) / spectrumArea.getHeight(), -60.0f, 12.0f);
+            const auto db = gainAt(pt);
             if (drawCurve && (point != previousPoint || std::abs(db - previousGain) > 0.3f))
                 drawCurve(point, previousPoint, db);
             previousPoint = point;
             previousGain = db;
             break;
         }
+        case Gesture::point:
+            if (draggedPoint >= 0 && editPoint)
+            {
+                auto point = processing.eq.points[draggedPoint];
+                point.hz = frequency(unitX(pt, spectrumArea));
+                point.gain = gainAt(pt);
+                editPoint(draggedPoint, point);
+            }
+            break;
         case Gesture::none: break;
     }
 }
@@ -413,11 +545,63 @@ void Plots::mouseDrag(const juce::MouseEvent& event)
 
 void Plots::mouseUp(const juce::MouseEvent& event)
 {
-    updateGesture(event.position);
-    if (addZone && (gesture == Gesture::horizontalBand || gesture == Gesture::verticalBand)
-        && std::abs(bandStart - bandEnd) > 0.002)
-        addZone(frequency(std::min(bandStart, bandEnd)), frequency(std::max(bandStart, bandEnd)));
+    if (gesture != Gesture::point || event.mouseWasDraggedSinceMouseDown())
+        updateGesture(event.position);
+    if (gesture == Gesture::horizontalBand || gesture == Gesture::verticalBand)
+    {
+        const auto add = event.mods.isShiftDown() || event.mods.isCtrlDown() || event.mods.isCommandDown();
+        if (event.mouseWasDraggedSinceMouseDown() && addZone && std::abs(bandStart - bandEnd) > 0.00015)
+            addZone(frequency(std::min(bandStart, bandEnd)), frequency(std::max(bandStart, bandEnd)), add);
+        else if (selectZone)
+        {
+            const auto hz = frequency(bandEnd);
+            auto found = -1;
+            auto width = maximumHz(timeline.rate);
+            for (int i = 0; i < processing.eq.count; ++i)
+            {
+                const auto& zone = processing.eq.zones[i];
+                if (hz >= zone.low && hz <= zone.high && zone.high - zone.low <= width)
+                {
+                    width = zone.high - zone.low;
+                    found = i;
+                }
+            }
+            selectZone(found, add);
+        }
+    }
     gesture = Gesture::none;
+    draggedPoint = -1;
+    repaint();
+}
+
+void Plots::mouseDoubleClick(const juce::MouseEvent& event)
+{
+    if (tool == Tool::point && spectrumArea.contains(event.getPosition()) && removePoint)
+        if (const auto i = pointAt(event.position); i >= 0) removePoint(i);
+}
+
+void Plots::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
+{
+    if (tool == Tool::point && spectrumArea.contains(event.getPosition()) && editPoint)
+    {
+        if (const auto i = pointAt(event.position); i >= 0)
+        {
+            auto point = processing.eq.points[i];
+            point.q = std::clamp(point.q * std::exp2(wheel.deltaY), 0.5f, 40.0f);
+            editPoint(i, point);
+        }
+        return;
+    }
+
+    if (!waveformSource || (!waveArea.contains(event.getPosition()) && !spectrogramArea.contains(event.getPosition())))
+        return;
+
+    const auto focus = unitX(event.position, waveArea);
+    const auto time = std::lerp(viewStart, viewEnd, focus);
+    const auto width = std::clamp((viewEnd - viewStart) * std::exp2(-wheel.deltaY * 2.0),
+                                  std::min(1.0, 16.0 / waveformSource->audio.getNumSamples()), 1.0);
+    viewStart = std::clamp(time - focus * width, 0.0, 1.0 - width);
+    viewEnd = viewStart + width;
     repaint();
 }
 
