@@ -24,12 +24,22 @@ EffectsPanel::EffectsPanel()
         slider.setRange(control.min, control.max, 1.0);
         const auto defaultValue = Effects{}.*control.member;
         slider.setDoubleClickReturnValue(true, defaultValue);
-        slider.setTextValueSuffix(ru(control.units));
-        if (i != 8)
+        if (control.member == &Effects::echoMs)
+        {
+            slider.setTextValueSuffix(ru(control.units));
+        }
+        else
+        {
             slider.textFromValueFunction = [control, defaultValue](double value)
             {
                 return value == defaultValue ? ru("Выкл.") : juce::String(value, 0) + ru(control.units);
             };
+            slider.valueFromTextFunction = [defaultValue](const juce::String& value)
+            {
+                const auto number = value.trim().initialSectionContainingOnly("0123456789-.,").replaceCharacter(',', '.');
+                return number.isEmpty() ? static_cast<double>(defaultValue) : number.getDoubleValue();
+            };
+        }
         slider.onValueChange = [this, i, control]
         {
             current.*control.member = static_cast<float>(sliders[i].getValue());
@@ -45,7 +55,10 @@ void EffectsPanel::set(const Effects& value)
 {
     current = value;
     for (std::size_t i = 0; i < effectControls.size(); ++i)
+    {
         sliders[i].setValue(value.*effectControls[i].member, juce::dontSendNotification);
+        sliders[i].updateText();
+    }
 }
 
 void EffectsPanel::resized()
